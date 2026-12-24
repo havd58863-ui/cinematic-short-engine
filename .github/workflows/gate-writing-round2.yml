@@ -87,10 +87,18 @@ jobs:
 
       - name: Push results to gate-results branch
         if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           [ -d "$OUT" ] || { echo "no results dir"; exit 0; }
-          REMOTE="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          # Keep the token out of the remote URL (and out of git's argv/logs).
+          AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          unset GH_TOKEN
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH"
+          REMOTE="https://github.com/${{ github.repository }}.git"
           for try in 1 2 3 4 5; do
             rm -rf /tmp/gr
             if ! git clone --quiet --depth 1 --branch gate-results "$REMOTE" /tmp/gr 2>/dev/null; then

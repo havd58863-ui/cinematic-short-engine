@@ -15,6 +15,7 @@ The terminal `failed_validation` after exhausted repairs is the harness's call.
 
 from __future__ import annotations
 
+import pathlib
 import re
 from collections.abc import Mapping
 from enum import StrEnum
@@ -22,6 +23,7 @@ from typing import Any
 
 from pydantic import Field
 
+from engine.config import ConfigError, find_config_dir, load_yaml
 from engine.contracts import AccountId, StrictModel
 
 BANNED_PHRASES = (
@@ -191,10 +193,21 @@ def validate_script(
     metrics: dict[str, float | int | str | bool] = {}
 
     for field in spec.required_fields:
-        if _lookup(obj, script_obj, field) is None:
+        value = _lookup(obj, script_obj, field)
+        if value is None:
             issues.append(
                 _issue(FailureCode.MISSING_FIELD, field, "field present", "absent",
                        f"Add the missing '{field}' field with real content.")
+            )
+        elif field not in spec.spoken_fields and isinstance(value, str) and not value.strip():
+            issues.append(
+                _issue(
+                    FailureCode.EMPTY_FIELD,
+                    field,
+                    "non-empty text",
+                    "empty or whitespace only",
+                    f"Fill '{field}' with real content; an empty field cannot satisfy the contract.",
+                )
             )
 
     spoken_texts: dict[str, str] = {}
@@ -376,3 +389,55 @@ def validate_editor_extras(
                 )
             )
     return issues
+
+
+def load_script_constraints(
+    account: AccountId,
+    task_type: str = "write",
+    config_dir: str | pathlib.Path | None = None,
+) -> ScriptConstraints:
+    """Read the locked thresholds from config/writing_gate.yaml (single source of truth)."""
+    gate = load_yaml(find_config_dir(config_dir) / "writing_gate.yaml")
+    constraints = gate.get("constraints")
+    if not isinstance(constraints, Mapping):
+        raise ConfigError("writing_gate.yaml must contain a constraints mapping")
+    raw = constraints.get(account.value)
+    if not isinstance(raw, Mapping):
+        raise ConfigError(f"writing_gate.yaml has no constraints for {account.value}")
+
+    spoken = raw.get("spoken_fields")
+    if not isinstance(spoken, list) or not spoken:
+        raise ConfigError(f"writing_gate.yaml must declare spoken_fields for {account.value}")
+    required_map = raw.get("required_fields")
+    if not isinstance(required_map, Mapping) or not isinstance(required_map.get(task_type), list):
+        raise ConfigError(
+            f"writing_gate.yaml must declare required_fields.{task_type} for {account.value}"
+        )
+    total = raw.get("total_words")
+    if not isinstance(total, list) or len(total) != 2:
+        raise ConfigError(
+            f"writing_gate.yaml must declare total_words [min, max] for {account.value}"
+        )
+    budgets = raw.get("beat_budgets") or {}
+    if not isinstance(budgets, Mapping):
+        raise ConfigError(f"writing_gate.yaml beat_budgets for {account.value} must be a mapping")
+    shared = constraints.get("shared") or {}
+    if not isinstance(shared, Mapping):
+        raise ConfigError("writing_gate.yaml constraints.shared must be a mapping")
+
+    return ScriptConstraints(
+        account=account,
+        spoken_fields=[str(field) for field in spoken],
+        required_fields=[str(field) for field in required_map[task_type]],
+        total_words=(int(total[0]), int(total[1])),
+        beat_budgets={
+            str(field): BeatBudget(min_words=int(bounds[0]), max_words=int(bounds[1]))
+            for field, bounds in budgets.items()
+        },
+        hook_field=raw.get("hook_field"),
+        hook_max_words=raw.get("hook_max_words"),
+        must_differ=[(str(pair[0]), str(pair[1])) for pair in raw.get("must_differ", [])],
+        min_english_ratio=float(shared.get("min_english_ratio", 0.95)),
+        max_repetition_ratio=float(shared.get("max_repetition_ratio", 0.15)),
+        duplication_threshold=float(shared.get("duplication_threshold", 0.85)),
+    )

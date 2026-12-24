@@ -63,7 +63,52 @@ def validate_toolchain_manifest(config_dir: str | pathlib.Path | None = None) ->
 
     if errors:
         raise ConfigError("; ".join(errors))
-    return {"ok": True, "tool_count": len(tools), "tool_ids": sorted(seen)}
+
+    profiles = manifest.get("image_profiles")
+    if not isinstance(profiles, dict) or not isinstance(profiles.get("base"), list):
+        raise ConfigError("toolchain.yaml must declare image_profiles with a base list")
+    for profile_name, tool_ids in profiles.items():
+        if not isinstance(tool_ids, list):
+            raise ConfigError(f"image_profiles.{profile_name} must be a list of tool ids")
+        unknown = [str(tool_id) for tool_id in tool_ids if str(tool_id) not in seen]
+        if unknown:
+            raise ConfigError(
+                f"image_profiles.{profile_name} references unknown tools: {', '.join(unknown)}"
+            )
+
+    return {
+        "ok": True,
+        "tool_count": len(tools),
+        "tool_ids": sorted(seen),
+        "image_profiles": sorted(str(name) for name in profiles),
+    }
+
+
+def required_tools(manifest: dict[str, Any], profile: str) -> list[dict[str, Any]]:
+    """Resolve the tools an image profile must provide (base tools plus profile extras)."""
+    profiles = manifest.get("image_profiles")
+    if not isinstance(profiles, dict):
+        raise ConfigError("toolchain.yaml must declare image_profiles")
+    base = profiles.get("base")
+    if not isinstance(base, list):
+        raise ConfigError("toolchain.yaml must declare image_profiles.base")
+    if profile != "base" and profile not in profiles:
+        valid = ", ".join(sorted(str(name) for name in profiles))
+        raise ConfigError(f"Unknown image profile '{profile}'. Valid profiles: {valid}")
+    extra = [] if profile == "base" else profiles[profile]
+    if not isinstance(extra, list):
+        raise ConfigError(f"image_profiles.{profile} must be a list of tool ids")
+
+    wanted = list(dict.fromkeys([*base, *extra]))
+    by_id = {
+        str(tool.get("id")): tool
+        for tool in manifest.get("tools", [])
+        if isinstance(tool, dict)
+    }
+    unknown = [str(tool_id) for tool_id in wanted if str(tool_id) not in by_id]
+    if unknown:
+        raise ConfigError(f"image profile '{profile}' references unknown tools: {', '.join(unknown)}")
+    return [by_id[str(tool_id)] for tool_id in wanted]
 
 
 def _module_present(name: str) -> bool:
@@ -74,7 +119,10 @@ def _module_present(name: str) -> bool:
         return False
 
 
-def diagnose(config_dir: str | pathlib.Path | None = None) -> dict[str, Any]:
+def diagnose(
+    config_dir: str | pathlib.Path | None = None,
+    profile: str | None = None,
+) -> dict[str, Any]:
     """Report installed local capabilities without importing heavy packages or exposing secrets."""
     manifest = load_toolchain(config_dir)
     modules: dict[str, bool] = {}
@@ -86,7 +134,7 @@ def diagnose(config_dir: str | pathlib.Path | None = None) -> dict[str, Any]:
         for binary in tool.get("binaries") or []:
             binaries[str(binary)] = shutil.which(str(binary))
 
-    return {
+    result: dict[str, Any] = {
         "python": {
             "version": platform.python_version(),
             "required_major_minor": manifest.get("python", {}).get("required"),
@@ -102,3 +150,23 @@ def diagnose(config_dir: str | pathlib.Path | None = None) -> dict[str, Any]:
             "Live Gemini and Reactor checks require the owner's keys and are separate smoke gates.",
         ],
     }
+
+    if profile is not None:
+        tools = required_tools(manifest, profile)
+        required_modules = sorted(
+            {str(m) for tool in tools for m in (tool.get("python_modules") or [])}
+        )
+        required_binaries = sorted({str(b) for tool in tools for b in (tool.get("binaries") or [])})
+        missing_modules = [m for m in required_modules if not modules.get(m, _module_present(m))]
+        missing_binaries = [b for b in required_binaries if not binaries.get(b)]
+        result["strict"] = {
+            "profile": profile,
+            "required_tools": [str(tool.get("id")) for tool in tools],
+            "required_modules": required_modules,
+            "required_binaries": required_binaries,
+            "missing_modules": missing_modules,
+            "missing_binaries": missing_binaries,
+            "ok": not missing_modules and not missing_binaries,
+        }
+
+    return result

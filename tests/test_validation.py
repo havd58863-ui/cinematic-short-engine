@@ -1,32 +1,22 @@
 """Negative/positive unit cases for engine.validation (owner spec section 19)."""
 
+import pytest
+
+from engine.config import ConfigError
 from engine.contracts import AccountId
 from engine.validation import (
     BeatBudget,
     FailureCode,
     ScriptConstraints,
     ValidationStatus,
+    load_script_constraints,
     validate_script,
 )
 
 SPOKEN = ["hook", "curiosity", "psychological_mechanism", "realization", "final_line"]
 
-PSYCH = ScriptConstraints(
-    account=AccountId.PSYCHOLOGY,
-    spoken_fields=SPOKEN,
-    required_fields=[*SPOKEN, "title"],
-    total_words=(150, 230),
-    beat_budgets={
-        "hook": BeatBudget(min_words=8, max_words=12),
-        "curiosity": BeatBudget(min_words=32, max_words=48),
-        "psychological_mechanism": BeatBudget(min_words=60, max_words=85),
-        "realization": BeatBudget(min_words=45, max_words=65),
-        "final_line": BeatBudget(min_words=12, max_words=20),
-    },
-    hook_field="hook",
-    hook_max_words=12,
-    must_differ=[("psychological_mechanism", "realization"), ("realization", "final_line")],
-)
+# Production thresholds come from config/writing_gate.yaml, never from this file.
+PSYCH = load_script_constraints(AccountId.PSYCHOLOGY)
 
 
 def filler(tag: str, count: int) -> str:
@@ -36,6 +26,8 @@ def filler(tag: str, count: int) -> str:
 def valid_psych() -> dict:
     return {
         "title": "The Weight of Quiet",
+        "hook_family": "recognition",
+        "visual_metaphor": "A phone glowing face-up in an empty room.",
         "hook": filler("h", 10),
         "curiosity": filler("c", 40),
         "psychological_mechanism": filler("m", 70),
@@ -147,6 +139,50 @@ def test_missing_field_named():
     del obj["title"]
     report = validate_script(obj, PSYCH)
     assert FailureCode.MISSING_FIELD in codes(report)
+
+
+def test_empty_required_field_rejected():
+    obj = valid_psych()
+    obj["title"] = ""
+    report = validate_script(obj, PSYCH)
+    assert FailureCode.EMPTY_FIELD in codes(report)
+    issue = next(i for i in report.issues if i.code is FailureCode.EMPTY_FIELD)
+    assert issue.field == "title"
+
+
+def test_whitespace_only_required_field_rejected():
+    obj = valid_psych()
+    obj["visual_metaphor"] = "   \t "
+    report = validate_script(obj, PSYCH)
+    assert FailureCode.EMPTY_FIELD in codes(report)
+    assert next(i for i in report.issues if i.code is FailureCode.EMPTY_FIELD).field == "visual_metaphor"
+
+
+def test_constraints_are_read_from_writing_gate():
+    psych = load_script_constraints(AccountId.PSYCHOLOGY)
+    story = load_script_constraints(AccountId.STORYTELLING)
+    assert psych.total_words == (150, 230)
+    assert psych.beat_budgets["hook"] == BeatBudget(min_words=8, max_words=12)
+    assert psych.hook_field == "hook"
+    assert psych.hook_max_words == 12
+    assert psych.must_differ == [
+        ("psychological_mechanism", "realization"),
+        ("realization", "final_line"),
+    ]
+    assert psych.min_english_ratio == 0.95
+    assert psych.max_repetition_ratio == 0.15
+    assert psych.duplication_threshold == 0.85
+    assert story.total_words == (190, 300)
+    assert story.beat_budgets["journey"] == BeatBudget(min_words=61, max_words=95)
+    assert "hero_shot" in story.required_fields
+    edit = load_script_constraints(AccountId.PSYCHOLOGY, task_type="edit")
+    assert "edits" in edit.required_fields
+    assert "title" not in edit.required_fields
+
+
+def test_unknown_task_type_is_named():
+    with pytest.raises(ConfigError):
+        load_script_constraints(AccountId.PSYCHOLOGY, task_type="storyboard")
 
 
 def test_non_object_fails_validation_outright():

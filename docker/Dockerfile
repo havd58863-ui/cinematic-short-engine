@@ -2,7 +2,7 @@
 FROM python:3.12-slim-bookworm@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258
 
 ARG REQUIREMENTS_LOCK=requirements/locks/core.txt
-ARG APT_PACKAGES="ca-certificates ffmpeg fonts-noto-core git libgomp1 libsndfile1"
+ARG APT_PACKAGES="ca-certificates ffmpeg fonts-noto-core git libatomic1 libgomp1 libsndfile1"
 ARG UV_VERSION=0.13.3
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
