@@ -1,4 +1,4 @@
-"""Command-line entry point for foundation diagnostics."""
+"""Command-line entry point for foundation diagnostics and the first vertical slice."""
 
 from __future__ import annotations
 
@@ -8,8 +8,13 @@ import pathlib
 import sys
 from typing import Any
 
+from pydantic import ValidationError
+
 from engine.config import ConfigError, list_accounts, load_account, validate_configuration
+from engine.contracts import AccountId
+from engine.edit.render import MediaError
 from engine.toolchain import diagnose, validate_toolchain_manifest
+from engine.vertical_slice import SliceError, SliceRequest, run_slice
 
 
 def _emit(value: dict[str, Any], as_json: bool) -> None:
@@ -46,11 +51,31 @@ def build_parser() -> argparse.ArgumentParser:
 
     accounts = sub.add_parser("accounts", help="List configured accounts")
     accounts.add_argument("--json", action="store_true")
+
+    slice_cmd = sub.add_parser(
+        "run-vertical-slice",
+        help="Render a synthetic 5-8s vertical MP4, gate it, and keep a resumable manifest",
+    )
+    slice_cmd.add_argument(
+        "--account", default=AccountId.PSYCHOLOGY.value, choices=[a.value for a in AccountId]
+    )
+    slice_cmd.add_argument("--output-dir", type=pathlib.Path, help="Defaults to runs/<run-id>")
+    slice_cmd.add_argument("--run-id", default="slice-demo")
+    slice_cmd.add_argument("--duration", type=float, default=6.0, help="Seconds, 5-8")
+    slice_cmd.add_argument(
+        "--silent",
+        action="store_true",
+        help="Render silence instead of a tone; the quality gate then allows it",
+    )
+    slice_cmd.add_argument("--no-resume", action="store_true", help="Ignore an existing manifest")
+    slice_cmd.add_argument("--preset", default="veryfast", help="libx264 preset")
+    slice_cmd.add_argument("--json", action="store_true")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    exit_code = 0
     try:
         if args.command == "doctor":
             result = diagnose(args.config_dir, profile=args.profile if args.strict else None)
@@ -63,9 +88,30 @@ def main(argv: list[str] | None = None) -> int:
                 account_id: load_account(account_id, args.config_dir)["name"]
                 for account_id in list_accounts(args.config_dir)
             }
+        elif args.command == "run-vertical-slice":
+            request = SliceRequest(
+                account=AccountId(args.account),
+                output_dir=args.output_dir or pathlib.Path("runs") / args.run_id,
+                run_id=args.run_id,
+                duration_seconds=args.duration,
+                silent=args.silent,
+                resume=not args.no_resume,
+                preset=args.preset,
+            )
+            result = run_slice(request)
+            exit_code = 0 if result["ok"] else 1
         else:  # pragma: no cover - argparse enforces the commands above
             raise AssertionError(args.command)
     except ConfigError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except SliceError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except MediaError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 3
+    except ValidationError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     _emit(result, args.json)
@@ -81,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
