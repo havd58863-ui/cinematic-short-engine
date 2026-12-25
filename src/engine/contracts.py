@@ -56,6 +56,8 @@ class ElementKind(StrEnum):
     SILENCE = "silence"
     TEXT = "text"
     COLOR = "color"
+    IMAGE = "image"
+    VIDEO = "video"
 
 
 class RunRequest(StrictModel):

@@ -4,7 +4,7 @@ from collections.abc import Callable
 import pytest
 
 from engine.contracts import EDL, AccountId, ElementDecision, SubtitleCue
-from engine.edit.render import MediaError, ass_timestamp, build_ass, render_edl
+from engine.edit.render import MediaError, _build_timeline, ass_timestamp, build_ass, render_edl
 from engine.qa.gates import probe_media, run_quality_gates
 from engine.vertical_slice import SliceRequest, demo_direction
 
@@ -70,7 +70,7 @@ def test_render_refuses_elements_it_cannot_draw(tmp_path: pathlib.Path) -> None:
     )
     audio = tmp_path / "voice.wav"
     audio.write_bytes(b"")
-    with pytest.raises(MediaError, match="only draws colour blocks"):
+    with pytest.raises(MediaError, match="draws colour blocks"):
         render_edl(edl, [], audio, tmp_path / "out.mp4")
 
 
@@ -91,6 +91,104 @@ def test_render_produces_a_master_that_passes_the_gates(
     assert probe.audio_channels == 2
     assert probe.audio_sample_rate == 48000
     assert probe.duration_seconds == pytest.approx(5.0, abs=0.1)
+
+    report = run_quality_gates(result.output_path, expected_duration=5.0)
+    assert report.ok, report.failures
+
+
+def _element(
+    kind: str,
+    name: str,
+    start: float,
+    duration: float,
+    **parameters,
+) -> ElementDecision:
+    return ElementDecision(
+        kind=kind,
+        name=name,
+        why=f"{name} earns its place in the cut with a written reason.",
+        narrative_function="development",
+        start_seconds=start,
+        duration_seconds=duration,
+        parameters=parameters,
+    )
+
+
+def test_build_timeline_refuses_missing_media_and_gaps(tmp_path: pathlib.Path) -> None:
+    missing = EDL(
+        account=AccountId.PSYCHOLOGY,
+        elements=[_element("image", "still", 0.0, 2.0, path=str(tmp_path / "nope.png"))],
+        total_duration_seconds=2.0,
+    )
+    with pytest.raises(MediaError, match="missing file"):
+        _build_timeline(missing, width=1080, height=1920, fps=30)
+
+    gap = EDL(
+        account=AccountId.PSYCHOLOGY,
+        elements=[
+            _element("color", "one", 0.0, 2.0, color="#0B1F33"),
+            _element("color", "two", 2.5, 2.0, color="#12405A"),
+        ],
+        total_duration_seconds=4.5,
+    )
+    with pytest.raises(MediaError, match="gapless timeline"):
+        _build_timeline(gap, width=1080, height=1920, fps=30)
+
+    bad_fit = EDL(
+        account=AccountId.PSYCHOLOGY,
+        elements=[
+            _element("color", "one", 0.0, 1.0, color="#0B1F33"),
+        ],
+        total_duration_seconds=1.0,
+    )
+    assert _build_timeline(bad_fit, width=1080, height=1920, fps=30)[0] == []
+
+
+def test_build_timeline_refuses_unknown_fit(tmp_path: pathlib.Path) -> None:
+    image = tmp_path / "still.png"
+    image.write_bytes(b"not really a png")
+    edl = EDL(
+        account=AccountId.PSYCHOLOGY,
+        elements=[_element("image", "still", 0.0, 2.0, path=str(image), fit="squash")],
+        total_duration_seconds=2.0,
+    )
+    with pytest.raises(MediaError, match="use 'cover' or 'contain'"):
+        _build_timeline(edl, width=1080, height=1920, fps=30)
+
+
+def test_render_mixes_image_video_and_colour_into_a_gated_master(
+    tmp_path: pathlib.Path,
+    make_tone: Callable[..., pathlib.Path],
+    make_image: Callable[..., pathlib.Path],
+    make_clip: Callable[..., pathlib.Path],
+) -> None:
+    still = make_image(tmp_path / "still.png", size="1920x1080")
+    clip = make_clip(tmp_path / "clip.mp4", size="1080x1920", seconds=3.0)
+    edl = EDL(
+        account=AccountId.PSYCHOLOGY,
+        elements=[
+            _element("image", "cold_still", 0.0, 2.0, path=str(still)),
+            _element(
+                "video", "b_roll", 2.0, 2.0, path=str(clip), trim_start=0.5, fit="cover"
+            ),
+            _element("color", "closing_card", 4.0, 1.0, color="#B4741F", fit="contain"),
+        ],
+        total_duration_seconds=5.0,
+    )
+    cues = [
+        SubtitleCue(index=0, start_seconds=0.2, end_seconds=1.8, text="A real still opens."),
+        SubtitleCue(index=1, start_seconds=2.2, end_seconds=4.8, text="Then real footage cuts in."),
+    ]
+    audio = make_tone(tmp_path / "voice.wav", 5.0)
+
+    result = render_edl(edl, cues, audio, tmp_path / "final.mp4", preset="ultrafast")
+
+    probe = probe_media(result.output_path)
+    assert (probe.width, probe.height) == (1080, 1920)
+    assert probe.fps == pytest.approx(30.0, abs=0.01)
+    assert probe.duration_seconds == pytest.approx(5.0, abs=0.1)
+    assert probe.audio_channels == 2
+    assert probe.audio_sample_rate == 48000
 
     report = run_quality_gates(result.output_path, expected_duration=5.0)
     assert report.ok, report.failures

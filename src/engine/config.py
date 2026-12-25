@@ -270,7 +270,7 @@ def load_voices_config(config_dir: str | pathlib.Path | None = None) -> dict[str
             raise ConfigError(f"voices.yaml#{voice_key}.engine must be 'gemini_tts' (primary engine)")
         if profile.get("language") != "en":
             raise ConfigError(f"voices.yaml#{voice_key}.language must be 'en'")
-        _text(profile.get("style"), f"voices.yaml#{voice_key}.style")
+        style = _text(profile.get("style"), f"voices.yaml#{voice_key}.style")
         voice_name = profile.get("voice_name")
         if voice_name is not None and not isinstance(voice_name, str):
             raise ConfigError(f"voices.yaml#{voice_key}.voice_name must be text or null")
@@ -290,6 +290,7 @@ def load_voices_config(config_dir: str | pathlib.Path | None = None) -> dict[str
             "model": profile.get("model"),
             "voice_name": voice_name,
             "language": "en",
+            "style": style,
             "fallback": {"engine": "kokoro", "voice_name": fallback_voice, "speed": speed},
         }
 

@@ -1,0 +1,198 @@
+"""Offline tests for the Ollama client and the bounded write/repair loop."""
+
+import json
+
+import pytest
+
+from engine.brain.ollama import OllamaClient, OllamaError
+from engine.brain.transport import TransportError
+from engine.brain.writing import (
+    ScriptWriter,
+    WritingFailed,
+    build_writing_prompt,
+    script_text,
+)
+from engine.contracts import AccountId
+from engine.validation import load_script_constraints
+
+PSYCH = AccountId.PSYCHOLOGY
+CONSTRAINTS = load_script_constraints(PSYCH)
+
+
+def filler(tag: str, count: int) -> str:
+    return " ".join(f"{tag}{i}" for i in range(count)) + "."
+
+
+def valid_psych() -> dict:
+    return {
+        "account": PSYCH.value,
+        "title": "The Weight of Quiet",
+        "hook_family": "recognition",
+        "visual_metaphor": "A phone glowing face-up in an empty room.",
+        "hook": filler("h", 10),
+        "curiosity": filler("c", 40),
+        "psychological_mechanism": filler("m", 70),
+        "realization": filler("r", 55),
+        "final_line": filler("f", 15),
+    }
+
+
+def with_term(term: str, count: int) -> str:
+    tokens = term.split() + [f"z{i}" for i in range(count - len(term.split()))]
+    return " ".join(tokens) + "."
+
+
+def reply(script: dict, **extra) -> dict:
+    return {"model": "gemma4:12b", "response": json.dumps(script), **extra}
+
+
+def test_client_uses_the_pinned_writer_and_the_config_budget(stub_transport) -> None:
+    stub = stub_transport([reply(valid_psych())])
+    client = OllamaClient(transport=stub, environ={})
+
+    result = client.generate_json("write something")
+
+    assert result.attempts == 1
+    assert client.model.startswith("gemma4:12b@sha256:")
+    assert stub.calls[0]["url"] == "http://127.0.0.1:11434/api/generate"
+    payload = stub.calls[0]["payload"]
+    assert payload["model"] == "gemma4:12b"
+    assert payload["format"] == "json"
+    assert payload["stream"] is False
+    assert payload["options"]["temperature"] == pytest.approx(0.35)
+    assert stub.calls[0]["timeout"] == 60.0
+
+
+def test_client_reads_the_base_url_from_the_environment(stub_transport) -> None:
+    stub = stub_transport([reply(valid_psych())])
+    client = OllamaClient(
+        transport=stub, environ={"OLLAMA_BASE_URL": "http://gpu-box:11434/"}, timeout=12.5
+    )
+
+    client.generate_json("write something")
+
+    assert stub.calls[0]["url"] == "http://gpu-box:11434/api/generate"
+    assert stub.calls[0]["timeout"] == 12.5
+
+
+def test_client_retries_a_transport_failure_and_reports_the_attempt(stub_transport) -> None:
+    stub = stub_transport([TransportError("connection refused"), reply(valid_psych())])
+    client = OllamaClient(transport=stub, environ={})
+
+    result = client.generate_json("write something")
+
+    assert result.attempts == 2
+    assert len(stub.calls) == 2
+
+
+def test_client_stops_after_the_configured_retry_budget(stub_transport) -> None:
+    stub = stub_transport([TransportError("boom")] * 3)
+    client = OllamaClient(transport=stub, environ={})
+
+    assert client.attempts_allowed == 3
+    with pytest.raises(OllamaError, match="after 3 attempts"):
+        client.generate_json("write something")
+    assert len(stub.calls) == 3
+
+
+def test_client_refuses_a_digest_that_is_not_the_pinned_one(stub_transport) -> None:
+    stub = stub_transport([reply(valid_psych(), digest="sha256:deadbeef")])
+    client = OllamaClient(transport=stub, environ={})
+
+    with pytest.raises(OllamaError, match="but models.yaml pins"):
+        client.generate_json("write something")
+
+
+def test_client_refuses_another_model_or_non_json_text(stub_transport) -> None:
+    other = stub_transport([{"model": "qwen2.5:0.5b", "response": "{}"}])
+    with pytest.raises(OllamaError, match="but models.yaml selects"):
+        OllamaClient(transport=other, environ={}).generate_json("write something")
+
+    prose = stub_transport([{"model": "gemma4:12b", "response": "here is your script"}])
+    with pytest.raises(OllamaError, match="did not return JSON"):
+        OllamaClient(transport=prose, environ={}).generate_json("write something")
+
+    array = stub_transport([{"model": "gemma4:12b", "response": "[1, 2]"}])
+    with pytest.raises(OllamaError, match="expected a JSON object"):
+        OllamaClient(transport=array, environ={}).generate_json("write something")
+
+
+def test_client_refuses_an_empty_prompt_without_calling_out(stub_transport) -> None:
+    stub = stub_transport([])
+    with pytest.raises(OllamaError, match="empty prompt"):
+        OllamaClient(transport=stub, environ={}).generate_json("   ")
+    assert stub.calls == []
+
+
+def test_writer_returns_the_first_valid_draft(stub_transport) -> None:
+    stub = stub_transport([reply(valid_psych())])
+    writer = ScriptWriter(OllamaClient(transport=stub, environ={}), account=PSYCH)
+
+    draft = writer.write("Why waiting feels safe")
+
+    assert draft.attempts == 1
+    assert draft.account is PSYCH
+    assert draft.script["hook"] == filler("h", 10)
+
+
+def test_writer_repairs_with_the_named_issues(stub_transport) -> None:
+    broken = valid_psych()
+    broken["psychological_mechanism"] = filler("m", 30)
+    stub = stub_transport([reply(broken), reply(valid_psych())])
+    writer = ScriptWriter(OllamaClient(transport=stub, environ={}), account=PSYCH)
+
+    draft = writer.write("Why waiting feels safe")
+
+    assert draft.attempts == 2
+    repair_prompt = stub.calls[1]["payload"]["prompt"]
+    assert "was rejected" in repair_prompt
+    assert "BEAT_BELOW_MIN" in repair_prompt
+    assert "psychological_mechanism" in repair_prompt
+
+
+def test_writer_feeds_cross_account_terms_back(stub_transport) -> None:
+    leaky = valid_psych()
+    leaky["curiosity"] = with_term("once upon a time", 40)
+    stub = stub_transport([reply(leaky), reply(valid_psych())])
+    writer = ScriptWriter(OllamaClient(transport=stub, environ={}), account=PSYCH)
+
+    draft = writer.write("Why waiting feels safe")
+
+    assert draft.attempts == 2
+    assert "CROSS_ACCOUNT_TERM once upon a time" in stub.calls[1]["payload"]["prompt"]
+
+
+def test_writer_gives_up_after_the_budget_and_names_every_issue(stub_transport) -> None:
+    broken = valid_psych()
+    broken["hook"] = filler("h", 30)
+    stub = stub_transport([reply(broken)] * 3)
+    writer = ScriptWriter(
+        OllamaClient(transport=stub, environ={}), account=PSYCH, repair_attempts=2
+    )
+
+    with pytest.raises(WritingFailed) as excinfo:
+        writer.write("Why waiting feels safe")
+
+    assert excinfo.value.attempts == 3
+    assert any("HOOK_TOO_LONG" in issue for issue in excinfo.value.issues)
+    assert len(stub.calls) == 3
+
+
+def test_prompt_lists_budgets_and_previous_issues() -> None:
+    prompt = build_writing_prompt(
+        account=PSYCH,
+        constraints=CONSTRAINTS,
+        brief="Why waiting feels safe",
+        issues=["HOOK_TOO_LONG hook: expected <= 12, actual 30"],
+    )
+    assert PSYCH.value in prompt
+    assert "Required fields:" in prompt
+    assert "psychological_mechanism" in prompt
+    assert "HOOK_TOO_LONG" in prompt
+
+
+def test_script_text_flattens_every_field() -> None:
+    script = valid_psych()
+    text = script_text(script)
+    assert script["title"] in text
+    assert filler("m", 70) in text

@@ -1,0 +1,230 @@
+"""Voice synthesis behind one interface: Gemini TTS primary, Kokoro emergency fallback.
+
+Keys are read from the environment only — never from config files, never from
+source. Kokoro cannot speak unless the caller passes owner approval, which is
+how `voices.yaml`'s `emergency_fallback_only` role is enforced in code.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import os
+import pathlib
+from collections.abc import Mapping
+from typing import Any
+
+from pydantic import Field
+
+from engine.brain.transport import Transport, TransportError, UrllibTransport
+from engine.config import load_voices_config
+from engine.contracts import AccountId, StrictModel
+
+GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
+API_KEY_ENVS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+KOKORO_ENDPOINT_ENV = "KOKORO_BASE_URL"
+
+
+class VoiceError(RuntimeError):
+    """A voice engine cannot be used as configured, or its reply is unusable."""
+
+
+class VoiceRequest(StrictModel):
+    account: AccountId
+    text: str = Field(min_length=1, max_length=20000)
+    output_path: pathlib.Path
+
+
+class SynthesisResult(StrictModel):
+    account: AccountId
+    engine: str
+    voice: str
+    path: str
+    bytes_written: int = Field(gt=0)
+    fallback_reason: str | None = None
+
+
+def _decode_audio(encoded: str, source: str) -> bytes:
+    try:
+        audio = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise VoiceError(f"{source} returned audio that is not valid base64") from exc
+    if not audio:
+        raise VoiceError(f"{source} returned an empty audio payload")
+    return audio
+
+
+def _write(request: VoiceRequest, audio: bytes) -> int:
+    request.output_path.parent.mkdir(parents=True, exist_ok=True)
+    request.output_path.write_bytes(audio)
+    return len(audio)
+
+
+class GeminiTTSProvider:
+    name = "gemini_tts"
+
+    def __init__(
+        self,
+        config: Mapping[str, Any],
+        *,
+        transport: Transport | None = None,
+        environ: Mapping[str, str] | None = None,
+        timeout: float = 90.0,
+    ) -> None:
+        self._probe_order = list(config["engines"]["gemini_tts"]["model_probe_order"])
+        self._transport = transport or UrllibTransport()
+        self._env = os.environ if environ is None else environ
+        self._timeout = timeout
+
+    def api_key(self) -> str:
+        for name in API_KEY_ENVS:
+            value = self._env.get(name)
+            if value:
+                return value
+        raise VoiceError(
+            "No Gemini API key in the environment; set GEMINI_API_KEY or GOOGLE_API_KEY "
+            "(keys never live in code or config)"
+        )
+
+    def synthesize(
+        self,
+        request: VoiceRequest,
+        profile: Mapping[str, Any],
+        *,
+        model: str | None = None,
+    ) -> SynthesisResult:
+        api_key = self.api_key()
+        chosen_model = model or profile.get("model") or (self._probe_order[0] if self._probe_order else None)
+        if not chosen_model:
+            raise VoiceError("voices.yaml has no locked TTS model; run the live probe first")
+        voice = profile.get("voice_name")
+        if not voice:
+            raise VoiceError(
+                "voices.yaml has no auditioned voice_name; the owner must approve a voice first"
+            )
+        payload = {
+            "contents": [{"parts": [{"text": f"{profile['style']}\n\n{request.text}"}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": str(voice)}}
+                },
+            },
+        }
+        url = f"{GEMINI_ENDPOINT}/{chosen_model}:generateContent?key={api_key}"
+        try:
+            response = self._transport.post_json(url, payload, timeout=self._timeout)
+        except TransportError as exc:
+            raise VoiceError(f"Gemini TTS request failed: {exc}") from exc
+        audio = _decode_audio(_inline_audio(response), "Gemini TTS")
+        return SynthesisResult(
+            account=request.account,
+            engine=self.name,
+            voice=str(voice),
+            path=str(request.output_path),
+            bytes_written=_write(request, audio),
+        )
+
+
+def _inline_audio(response: Mapping[str, Any]) -> str:
+    for candidate in response.get("candidates") or []:
+        content = candidate.get("content") if isinstance(candidate, Mapping) else None
+        for part in (content or {}).get("parts") or []:
+            if not isinstance(part, Mapping):
+                continue
+            inline = part.get("inlineData") or part.get("inline_data")
+            if isinstance(inline, Mapping) and inline.get("data"):
+                return str(inline["data"])
+    raise VoiceError("Gemini TTS response carried no inline audio")
+
+
+class KokoroProvider:
+    name = "kokoro"
+
+    def __init__(
+        self,
+        *,
+        transport: Transport | None = None,
+        environ: Mapping[str, str] | None = None,
+        approved: bool = False,
+        timeout: float = 90.0,
+    ) -> None:
+        self._transport = transport or UrllibTransport()
+        self._env = os.environ if environ is None else environ
+        self._approved = approved
+        self._timeout = timeout
+
+    def synthesize(
+        self,
+        request: VoiceRequest,
+        profile: Mapping[str, Any],
+        *,
+        reason: str | None = None,
+    ) -> SynthesisResult:
+        if not self._approved:
+            raise VoiceError(
+                "Kokoro is emergency_fallback_only; it needs explicit owner approval before it "
+                "may speak"
+            )
+        base_url = self._env.get(KOKORO_ENDPOINT_ENV)
+        if not base_url:
+            raise VoiceError(f"{KOKORO_ENDPOINT_ENV} is not set; there is no Kokoro server to call")
+        fallback = profile["fallback"]
+        payload = {
+            "text": request.text,
+            "voice": fallback["voice_name"],
+            "speed": fallback["speed"],
+        }
+        try:
+            response = self._transport.post_json(
+                f"{base_url.rstrip('/')}/synthesize", payload, timeout=self._timeout
+            )
+        except TransportError as exc:
+            raise VoiceError(f"Kokoro request failed: {exc}") from exc
+        encoded = response.get("audio_base64")
+        if not isinstance(encoded, str) or not encoded:
+            raise VoiceError("Kokoro response carried no audio_base64")
+        audio = _decode_audio(encoded, "Kokoro")
+        return SynthesisResult(
+            account=request.account,
+            engine=self.name,
+            voice=str(fallback["voice_name"]),
+            path=str(request.output_path),
+            bytes_written=_write(request, audio),
+            fallback_reason=reason,
+        )
+
+
+class VoiceSynthesizer:
+    """One entry point for the voice stage; the fallback is announced, never silent."""
+
+    def __init__(
+        self,
+        *,
+        config_dir: str | pathlib.Path | None = None,
+        transport: Transport | None = None,
+        environ: Mapping[str, str] | None = None,
+        allow_fallback: bool = False,
+        timeout: float = 90.0,
+    ) -> None:
+        self.config = load_voices_config(config_dir)
+        self._allow_fallback = allow_fallback
+        self._gemini = GeminiTTSProvider(
+            self.config, transport=transport, environ=environ, timeout=timeout
+        )
+        self._kokoro = KokoroProvider(
+            transport=transport, environ=environ, approved=allow_fallback, timeout=timeout
+        )
+
+    def synthesize(
+        self, request: VoiceRequest, *, model: str | None = None
+    ) -> SynthesisResult:
+        profile = self.config["accounts"][request.account.value]
+        try:
+            return self._gemini.synthesize(request, profile, model=model)
+        except VoiceError as exc:
+            if not self._allow_fallback:
+                raise VoiceError(
+                    f"gemini_tts failed ({exc}); the Kokoro fallback needs owner approval"
+                ) from exc
+            return self._kokoro.synthesize(request, profile, reason=str(exc))
