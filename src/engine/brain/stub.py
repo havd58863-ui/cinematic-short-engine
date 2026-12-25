@@ -8,6 +8,7 @@ instead of being bypassed.
 
 from __future__ import annotations
 
+import json
 import pathlib
 from typing import Any
 
@@ -59,3 +60,24 @@ class StubScriptClient:
     def generate_json(self, prompt: str, *, seed: int = 0) -> OllamaReply:
         self.calls.append(prompt)
         return OllamaReply(model=self.model, payload=self.script(), attempts=1)
+
+
+class PreparedScriptClient:
+    """Replays a script JSON written ahead of time, with no model server at all.
+
+    The reply still goes through `ScriptWriter`, so a prepared script passes the same
+    validation and cross-account leak gates as a written one.
+    """
+
+    def __init__(self, path: str | pathlib.Path) -> None:
+        self.path = pathlib.Path(path)
+        self.model = "prepared"
+        self.calls: list[str] = []
+
+    def generate_json(self, prompt: str, *, seed: int = 0) -> OllamaReply:
+        self.calls.append(prompt)
+        return OllamaReply(
+            model=self.model,
+            payload=json.loads(self.path.read_text(encoding="utf-8")),
+            attempts=1,
+        )

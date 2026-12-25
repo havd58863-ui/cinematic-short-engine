@@ -214,3 +214,31 @@ def test_the_transport_keeps_the_http_status_and_the_error_body(monkeypatch) -> 
 
     assert caught.value.status == 429
     assert "daily quota exceeded" in str(caught.value)
+
+
+def test_the_prepared_client_replays_the_script_file(tmp_path) -> None:
+    from engine.brain.stub import PreparedScriptClient
+
+    path = tmp_path / "script.json"
+    path.write_text(json.dumps(valid_psych()), encoding="utf-8")
+
+    client = PreparedScriptClient(path)
+    reply = client.generate_json("ignored prompt")
+
+    assert reply.model == "prepared"
+    assert reply.attempts == 1
+    assert reply.payload == valid_psych()
+    assert client.calls == ["ignored prompt"]
+
+
+def test_a_prepared_script_passes_the_same_gates(tmp_path) -> None:
+    from engine.brain.stub import PreparedScriptClient
+
+    broken = valid_psych() | {"hook": "too short."}
+    path = tmp_path / "script.json"
+    path.write_text(json.dumps(broken), encoding="utf-8")
+
+    with pytest.raises(WritingFailed, match="hook"):
+        ScriptWriter(PreparedScriptClient(path), account=PSYCH, repair_attempts=0).write(
+            "Why waiting for certainty quietly becomes the decision."
+        )

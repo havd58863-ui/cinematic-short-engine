@@ -6,6 +6,7 @@ import pathlib
 from datetime import UTC, datetime
 
 import pytest
+from pydantic import ValidationError
 
 from engine.approvals import APPROVALS_NAME, load_approvals, record_approval
 from engine.cli import main
@@ -421,3 +422,92 @@ def test_the_edit_stage_refuses_a_foreign_edl(tmp_path: pathlib.Path) -> None:
     assert result["ok"] is False
     assert result["failed_stage"] == "08_edit"
     assert "editing across accounts" in result["error"]
+
+
+def test_the_script_mode_picks_the_writer(tmp_path: pathlib.Path) -> None:
+    from engine.brain.ollama import OllamaClient
+    from engine.brain.stub import PreparedScriptClient, StubScriptClient
+    from engine.orchestrator import build_script_client
+
+    prepared = tmp_path / "script.json"
+    prepared.write_text("{}", encoding="utf-8")
+
+    assert isinstance(build_script_client(_request(tmp_path)), StubScriptClient)
+    assert isinstance(
+        build_script_client(_request(tmp_path, script_mode="auto", offline=False)), OllamaClient
+    )
+    assert isinstance(
+        build_script_client(_request(tmp_path, script_mode="stub", offline=False)), StubScriptClient
+    )
+    assert isinstance(
+        build_script_client(
+            _request(tmp_path, script_mode="file", offline=False, script_file=str(prepared))
+        ),
+        PreparedScriptClient,
+    )
+
+
+def test_a_script_file_needs_the_file_mode(tmp_path: pathlib.Path) -> None:
+    with pytest.raises(ValidationError, match="needs script_file"):
+        _request(tmp_path, script_mode="file")
+    with pytest.raises(ValidationError, match="only read when script_mode is 'file'"):
+        _request(tmp_path, script_mode="stub", script_file="script.json")
+
+
+def test_a_stub_script_still_runs_every_stage(tmp_path: pathlib.Path) -> None:
+    result = run_pipeline(_request(tmp_path, script_mode="stub", offline=True))
+
+    assert result["ok"] is True, result.get("error")
+    script_stage = _manifest(tmp_path / "run")["stages"]["04_script"]
+    assert script_stage["metrics"]["script_mode"] == "stub"
+    assert script_stage["metrics"]["writer"] == "stub"
+
+
+def test_a_prepared_script_drives_the_offline_pipeline(tmp_path: pathlib.Path) -> None:
+    from engine.brain.stub import StubScriptClient
+
+    prepared = tmp_path / "script.json"
+    prepared.write_text(
+        json.dumps(StubScriptClient(account=AccountId.STORYTELLING).script()), encoding="utf-8"
+    )
+
+    result = run_pipeline(
+        _request(
+            tmp_path,
+            account=AccountId.STORYTELLING,
+            script_mode="file",
+            script_file=str(prepared),
+        )
+    )
+
+    assert result["ok"] is True, result.get("error")
+    script_stage = _manifest(tmp_path / "run")["stages"]["04_script"]
+    assert script_stage["metrics"]["writer"] == "prepared"
+
+
+def test_a_missing_ollama_server_hints_at_the_stub_mode(tmp_path: pathlib.Path) -> None:
+    from engine.brain.ollama import OllamaError
+    from engine.orchestrator.pipeline import PipelineContext, _stage_script
+
+    class Unreachable:
+        model = "ollama"
+
+        def generate_json(self, prompt: str, *, seed: int = 0):
+            raise OllamaError("connection refused")
+
+    request = _request(tmp_path, script_mode="auto", offline=False)
+    (tmp_path / "run").mkdir(parents=True, exist_ok=True)
+    context = PipelineContext(
+        request=request,
+        script_client=Unreachable(),
+        voice=None,
+        shots=None,
+        approvals=None,
+        references_provider=None,
+    )
+
+    outcome = _stage_script(context)
+
+    assert outcome.result.status.value == "failed"
+    assert "--script-mode stub" in outcome.result.error
+    assert "connection refused" in outcome.result.error

@@ -37,6 +37,8 @@ def _step(workflow: dict, name: str) -> dict:
 
 def _resolve(workflow: dict, tmp_path: pathlib.Path, **inputs: str) -> subprocess.CompletedProcess:
     """Run the real "Resolve and check the inputs" shell with stubbed workflow inputs."""
+    inputs.setdefault("script_mode", "stub")
+    inputs.setdefault("script_file", "")
     env = {
         "PATH": "/usr/bin:/bin:/usr/local/bin",
         "GITHUB_ENV": str(tmp_path / "github_env"),
@@ -73,6 +75,8 @@ def test_every_requested_input_exists_with_a_safe_default(workflow: dict) -> Non
         "allow_fallback",
         "no_references",
         "upscaler",
+        "script_mode",
+        "script_file",
     ]
     assert inputs["account"]["options"] == ["account_01_psychology", "account_02_storytelling"]
     assert inputs["mode"]["options"] == ["offline", "live"]
@@ -80,6 +84,9 @@ def test_every_requested_input_exists_with_a_safe_default(workflow: dict) -> Non
     assert inputs["upscaler"]["options"] == ["auto", "realesrgan", "ffmpeg", "none"]
     assert inputs["allow_fallback"]["default"] is False
     assert inputs["no_references"]["default"] is False
+    assert inputs["script_mode"]["options"] == ["stub", "ollama", "file"]
+    assert inputs["script_mode"]["default"] == "stub"
+    assert inputs["script_file"]["default"] == ""
 
 
 def test_runs_are_serialized_per_account_without_cancelling(workflow: dict) -> None:
@@ -231,3 +238,51 @@ def test_the_job_fails_only_at_the_end_so_artifacts_survive(workflow: dict) -> N
     last = workflow["jobs"]["run"]["steps"][-1]
     assert last["name"] == "Fail when the pipeline did not succeed"
     assert last["if"] == "env.PIPELINE_EXIT != '0'"
+
+
+def test_the_script_mode_reaches_the_container(workflow: dict) -> None:
+    resolve = _step(workflow, "Resolve and check the inputs")
+    run = _step(workflow, "Run the pipeline in the core image")
+
+    assert 'INPUT_SCRIPT_MODE: ${{ inputs.script_mode }}' in yaml.safe_dump(resolve)
+    assert "SCRIPT_MODE=$INPUT_SCRIPT_MODE" in resolve["run"]
+    assert '--script-mode "$SCRIPT_MODE"' in run["run"]
+    assert '[ -n "$SCRIPT_FILE" ] && args+=(--script-file "$SCRIPT_FILE")' in run["run"]
+
+
+def test_the_resolve_step_refuses_file_mode_without_a_path(
+    workflow: dict, tmp_path: pathlib.Path
+) -> None:
+    result = _resolve(
+        workflow,
+        tmp_path,
+        account=ACCOUNTS[0],
+        mode="live",
+        duration="6",
+        run_id="",
+        script_mode="file",
+        script_file="",
+    )
+
+    assert result.returncode == 1
+    assert "script_mode=file needs a script_file path" in result.stdout + result.stderr
+
+
+def test_the_resolve_step_exports_the_script_mode(
+    workflow: dict, tmp_path: pathlib.Path
+) -> None:
+    result = _resolve(
+        workflow,
+        tmp_path,
+        account=ACCOUNTS[1],
+        mode="live",
+        duration="6",
+        run_id="",
+        script_mode="file",
+        script_file="config/scripts/psychology.json",
+    )
+
+    assert result.returncode == 0, result.stderr
+    resolved = _resolved(tmp_path / "github_env")
+    assert resolved["SCRIPT_MODE"] == "file"
+    assert resolved["SCRIPT_FILE"] == "config/scripts/psychology.json"

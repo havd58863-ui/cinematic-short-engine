@@ -48,6 +48,17 @@ on:
         default: auto
         type: choice
         options: [auto, realesrgan, ffmpeg, none]
+      script_mode:
+        description: "Script stage writer (no Ollama server runs on a GitHub runner, so stub is the safe default)"
+        required: true
+        default: stub
+        type: choice
+        options: [stub, ollama, file]
+      script_file:
+        description: "Script JSON to replay, path inside the image (only with script_mode=file)"
+        required: false
+        default: ""
+        type: string
 
 # One run per account: a second dispatch on the same account waits instead of
 # scribbling over the same run directory.
@@ -72,6 +83,8 @@ jobs:
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_DURATION: ${{ inputs.duration }}
           INPUT_RUN_ID: ${{ inputs.run_id }}
+          INPUT_SCRIPT_MODE: ${{ inputs.script_mode }}
+          INPUT_SCRIPT_FILE: ${{ inputs.script_file }}
         run: |
           set -eu
           case "$INPUT_DURATION" in
@@ -90,8 +103,20 @@ jobs:
             echo "::error::run_id must be at least 4 characters"
             exit 1
           fi
+          case "$INPUT_SCRIPT_MODE" in
+            stub|ollama) ;;
+            file)
+              if [ -z "$INPUT_SCRIPT_FILE" ]; then
+                echo "::error::script_mode=file needs a script_file path"
+                exit 1
+              fi
+              ;;
+            *) echo "::error::script_mode must be stub, ollama or file"; exit 1 ;;
+          esac
           echo "RUN_ID=$run_id" >> "$GITHUB_ENV"
           echo "RUN_DIR=runs/$run_id" >> "$GITHUB_ENV"
+          echo "SCRIPT_MODE=$INPUT_SCRIPT_MODE" >> "$GITHUB_ENV"
+          echo "SCRIPT_FILE=$INPUT_SCRIPT_FILE" >> "$GITHUB_ENV"
 
       - uses: docker/setup-buildx-action@v3
 
@@ -167,7 +192,8 @@ jobs:
           set +e
           mkdir -p "$RUN_DIR"
           args=(run-pipeline --json --account "$ACCOUNT" --run-id "$RUN_ID")
-          args+=(--duration "$DURATION" --upscaler "$UPSCALER")
+          args+=(--duration "$DURATION" --upscaler "$UPSCALER" --script-mode "$SCRIPT_MODE")
+          [ -n "$SCRIPT_FILE" ] && args+=(--script-file "$SCRIPT_FILE")
           [ "$MODE" = "live" ] && args+=(--live)
           [ "$ALLOW_FALLBACK" = "true" ] && args+=(--allow-fallback)
           [ "$NO_REFERENCES" = "true" ] && args+=(--no-references)

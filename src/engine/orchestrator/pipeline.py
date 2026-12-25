@@ -16,7 +16,7 @@ import pathlib
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from engine.alerts import notify_stage_failure
 from engine.approvals import (
@@ -33,7 +33,7 @@ from engine.approvals import (
 from engine.audio.mastering import master_audio
 from engine.audio.providers import SynthesisResult, VoiceError, VoiceRequest, VoiceSynthesizer
 from engine.brain.ollama import OllamaClient, OllamaError
-from engine.brain.stub import StubScriptClient
+from engine.brain.stub import PreparedScriptClient, StubScriptClient
 from engine.brain.writing import ScriptWriter, WritingFailed, script_text
 from engine.contracts import (
     EDL,
@@ -137,8 +137,20 @@ class PipelineRequest(StrictModel):
     )
     references: bool = True
     upscaler: str = Field(default="auto", pattern="^(auto|realesrgan|ffmpeg|none)$")
+    # auto: stub when offline, Ollama when live. stub/file let a live run skip Ollama,
+    # which no GitHub Actions runner hosts, while every other stage stays live.
+    script_mode: str = Field(default="auto", pattern="^(auto|ollama|stub|file)$")
+    script_file: str | None = None
     resume: bool = True
     preset: str = Field(default="veryfast", min_length=1, max_length=20)
+
+    @model_validator(mode="after")
+    def the_script_file_matches_the_mode(self) -> PipelineRequest:
+        if self.script_mode == "file" and not self.script_file:
+            raise ValueError("script_mode 'file' needs script_file")
+        if self.script_mode != "file" and self.script_file:
+            raise ValueError(f"script_file is only read when script_mode is 'file', not {self.script_mode!r}")
+        return self
 
 
 @dataclass
@@ -174,6 +186,15 @@ def _sanitize(text: str, limit: int = 180) -> str:
     return cleaned[:limit] or "The line continues without words."
 
 
+def build_script_client(request: PipelineRequest) -> Any:
+    """Prepared file, deterministic stub, or the local Ollama server."""
+    if request.script_mode == "file":
+        return PreparedScriptClient(request.script_file)
+    if request.script_mode == "stub" or (request.script_mode == "auto" and request.offline):
+        return StubScriptClient(account=request.account)
+    return OllamaClient()
+
+
 def build_references_provider(request: PipelineRequest) -> ReferenceProvider:
     """Live runs draw references from Workers AI; local runs stay on the stub."""
     if request.offline:
@@ -196,7 +217,12 @@ def _stage_script(ctx: PipelineContext) -> StageOutcome:
     try:
         draft = ScriptWriter(ctx.script_client, account=ctx.request.account).write(ctx.request.brief)
     except (WritingFailed, OllamaError) as exc:
-        return _failed(stage, f"writing failed: {exc}")
+        hint = (
+            ""
+            if ctx.request.script_mode in ("stub", "file")
+            else " (no Ollama server? use --script-mode stub, or --script-mode file --script-file <path>)"
+        )
+        return _failed(stage, f"writing failed: {exc}{hint}")
     _write_json(ctx.output / SCRIPT_NAME, draft.script)
     return StageOutcome(
         result=StageResult(
@@ -207,6 +233,8 @@ def _stage_script(ctx: PipelineContext) -> StageOutcome:
                 "attempts": draft.attempts,
                 "script_words": len(script_text(draft.script).split()),
                 "seconds": draft.elapsed_seconds,
+                "script_mode": ctx.request.script_mode,
+                "writer": getattr(ctx.script_client, "model", "unknown"),
             },
         ),
         artifacts=[SCRIPT_NAME],
@@ -562,6 +590,8 @@ def _echo(request: PipelineRequest) -> dict[str, Any]:
         "offline": request.offline,
         "references": request.references,
         "upscaler": request.upscaler,
+        "script_mode": request.script_mode,
+        "script_file": request.script_file,
     }
 
 
@@ -657,7 +687,7 @@ def _execute(
     _check_request_echo(request, output)
 
     if script_client is None:
-        script_client = StubScriptClient(account=request.account) if request.offline else OllamaClient()
+        script_client = build_script_client(request)
     if voice is None:
         voice = VoiceSynthesizer(offline=request.offline, allow_fallback=request.allow_fallback)
     if shots is None:

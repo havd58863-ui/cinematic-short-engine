@@ -44,6 +44,23 @@ def config_copy(tmp_path: pathlib.Path) -> pathlib.Path:
     return target
 
 
+def _unlock(config_dir: pathlib.Path, voice_key: str) -> None:
+    path = config_dir / "voices.yaml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document[voice_key]["model"] = None
+    document[voice_key]["voice_name"] = None
+    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+
+
+@pytest.fixture()
+def unlocked_config(config_copy: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    """The shipped config is locked; the "not yet auditioned" paths need an unlocked copy."""
+    _unlock(config_copy, "account_01")
+    _unlock(config_copy, "account_02")
+    monkeypatch.setenv("ENGINE_CONFIG_DIR", str(config_copy))
+    return config_copy
+
+
 def _lock(config_dir: pathlib.Path, voice_key: str, model: str, voice: str) -> None:
     path = config_dir / "voices.yaml"
     document = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -52,7 +69,27 @@ def _lock(config_dir: pathlib.Path, voice_key: str, model: str, voice: str) -> N
     path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
 
 
-def test_the_audit_names_both_unlocked_profiles() -> None:
+def test_the_shipped_config_locks_both_voices() -> None:
+    report = audit_voices()
+
+    assert report["ok"] is True
+    assert report["unlocked"] == []
+    locked = {entry["account"]: entry for entry in report["accounts"]}
+    assert locked["account_01_psychology"]["voice_name"] == "Charon"
+    assert locked["account_02_storytelling"]["voice_name"] == "Algieba"
+    for entry in locked.values():
+        assert entry["model"] == "gemini-3.8-flash-tts"
+        assert entry["blockers"] == []
+        assert entry["notes"] == []
+
+
+def test_the_strict_cli_flag_passes_on_the_locked_config(capsys) -> None:
+    assert main(["probe-voices", "--strict", "--json"]) == 0
+
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+
+def test_the_audit_names_both_unlocked_profiles(unlocked_config: pathlib.Path) -> None:
     report = audit_voices()
 
     assert report["ok"] is False
@@ -87,7 +124,9 @@ def test_a_null_model_is_a_note_not_a_blocker(config_copy: pathlib.Path) -> None
     assert entry["will_use_model"] == "gemini-3.8-flash-tts"
 
 
-def test_the_audit_suggests_the_first_candidate_per_profile() -> None:
+def test_the_audit_suggests_the_first_candidate_per_profile(
+    unlocked_config: pathlib.Path,
+) -> None:
     report = audit_voices(accounts=(AccountId.PSYCHOLOGY,))
 
     entry = report["accounts"][0]
@@ -117,10 +156,10 @@ def test_a_locked_profile_passes_the_audit(config_copy: pathlib.Path) -> None:
     assert locked["account_01_psychology"]["notes"] == []
 
 
-def test_one_locked_profile_still_reports_the_other(config_copy: pathlib.Path) -> None:
-    _lock(config_copy, "account_01", "gemini-3.8-flash-tts", "Charon")
+def test_one_locked_profile_still_reports_the_other(unlocked_config: pathlib.Path) -> None:
+    _lock(unlocked_config, "account_01", "gemini-3.8-flash-tts", "Charon")
 
-    report = audit_voices(config_copy)
+    report = audit_voices(unlocked_config)
 
     assert report["ok"] is False
     assert report["unlocked"] == ["account_02_storytelling"]
@@ -168,7 +207,7 @@ def test_the_offline_audit_is_the_default() -> None:
 
     assert report["live"] is False
     assert "spent_credit" not in report
-    assert report["ok"] is False
+    assert report["ok"] is True
 
 
 def test_a_live_probe_without_a_key_names_the_variable(
@@ -183,7 +222,7 @@ def test_a_live_probe_without_a_key_names_the_variable(
 
 
 def test_a_live_probe_needs_a_voice_for_an_unlocked_profile(
-    stub_transport, tmp_path: pathlib.Path
+    stub_transport, tmp_path: pathlib.Path, unlocked_config: pathlib.Path
 ) -> None:
     with pytest.raises(VoiceProbeError, match="no voice_name yet"):
         run_probe(
@@ -268,7 +307,7 @@ def test_a_live_failure_is_reported_as_a_probe_error(
         )
 
 
-def test_the_cli_prints_the_audit(capsys) -> None:
+def test_the_cli_prints_the_audit(capsys, unlocked_config: pathlib.Path) -> None:
     assert main(["probe-voices", "--json"]) == 0
 
     report = json.loads(capsys.readouterr().out)
@@ -276,7 +315,9 @@ def test_the_cli_prints_the_audit(capsys) -> None:
     assert report["unlocked"] == [account.value for account in AccountId]
 
 
-def test_the_strict_cli_flag_exits_1_while_a_profile_is_unlocked(capsys) -> None:
+def test_the_strict_cli_flag_exits_1_while_a_profile_is_unlocked(
+    capsys, unlocked_config: pathlib.Path
+) -> None:
     assert main(["probe-voices", "--strict", "--json"]) == 1
 
     assert json.loads(capsys.readouterr().out)["ok"] is False
