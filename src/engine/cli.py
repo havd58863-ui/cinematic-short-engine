@@ -16,6 +16,12 @@ from engine.edit.render import MediaError
 from engine.orchestrator import PipelineError, PipelineRequest, run_pipeline
 from engine.toolchain import diagnose, validate_toolchain_manifest
 from engine.vertical_slice import SliceError, SliceRequest, run_slice
+from engine.voice_probe import (
+    PROBE_DIR,
+    VoiceProbeError,
+    VoiceProbeRequest,
+    run_probe,
+)
 
 
 def _emit(value: dict[str, Any], as_json: bool) -> None:
@@ -23,6 +29,11 @@ def _emit(value: dict[str, Any], as_json: bool) -> None:
         print(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True))
         return
     for key, item in value.items():
+        if isinstance(item, list) and item and isinstance(item[0], dict):
+            print(f"{key}:")
+            for entry in item:
+                print("  - " + json.dumps(entry, ensure_ascii=False, sort_keys=True))
+            continue
         print(f"{key}: {item}")
 
 
@@ -52,6 +63,29 @@ def build_parser() -> argparse.ArgumentParser:
 
     accounts = sub.add_parser("accounts", help="List configured accounts")
     accounts.add_argument("--json", action="store_true")
+
+    probe = sub.add_parser(
+        "probe-voices",
+        help="Audit (default, offline) or audition (--live) the TTS model and voice before locking",
+    )
+    probe.add_argument(
+        "--account",
+        action="append",
+        choices=[a.value for a in AccountId],
+        help="Repeatable; defaults to both accounts",
+    )
+    probe.add_argument(
+        "--live",
+        action="store_true",
+        help="Render one sample per account with the real Gemini key (spends credit)",
+    )
+    probe.add_argument("--voice", default=None, help="Prebuilt voice to audition or preview")
+    probe.add_argument(
+        "--model", default=None, help="Pin a model from the probe order instead of walking it"
+    )
+    probe.add_argument("--output-dir", type=pathlib.Path, help=f"Defaults to {PROBE_DIR}")
+    probe.add_argument("--strict", action="store_true", help="Exit 1 while a profile is unlocked")
+    probe.add_argument("--json", action="store_true")
 
     slice_cmd = sub.add_parser(
         "run-vertical-slice",
@@ -127,6 +161,19 @@ def main(argv: list[str] | None = None) -> int:
                 account_id: load_account(account_id, args.config_dir)["name"]
                 for account_id in list_accounts(args.config_dir)
             }
+        elif args.command == "probe-voices":
+            request = VoiceProbeRequest(
+                accounts=tuple(AccountId(value) for value in args.account)
+                if args.account
+                else tuple(AccountId),
+                live=args.live,
+                voice=args.voice,
+                model=args.model,
+                output_dir=args.output_dir or PROBE_DIR,
+            )
+            result = run_probe(request, config_dir=args.config_dir)
+            if args.strict and not result["ok"]:
+                exit_code = 1
         elif args.command == "run-vertical-slice":
             request = SliceRequest(
                 account=AccountId(args.account),
@@ -168,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-    except (SliceError, PipelineError) as exc:
+    except (SliceError, PipelineError, VoiceProbeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     except MediaError as exc:

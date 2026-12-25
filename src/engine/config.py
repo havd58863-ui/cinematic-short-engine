@@ -276,6 +276,20 @@ def load_voices_config(config_dir: str | pathlib.Path | None = None) -> dict[str
             "voices.yaml#engines.kokoro.role must stay 'emergency_fallback_only'; "
             "the fallback is announced only with owner approval"
         )
+    prebuilt = _string_list(
+        gemini.get("prebuilt_voices"), "voices.yaml#engines.gemini_tts.prebuilt_voices"
+    )
+    if len(set(prebuilt)) != len(prebuilt):
+        raise ConfigError("voices.yaml#engines.gemini_tts.prebuilt_voices must not repeat a name")
+    candidates = _string_list(
+        gemini.get("audition_candidates"), "voices.yaml#engines.gemini_tts.audition_candidates"
+    )
+    outside = [name for name in candidates if name not in prebuilt]
+    if outside:
+        raise ConfigError(
+            "voices.yaml#engines.gemini_tts.audition_candidates must come from prebuilt_voices; "
+            f"unknown: {', '.join(outside)}"
+        )
 
     accounts: dict[str, dict[str, Any]] = {}
     for account_id, voice_key in VOICE_ACCOUNT_KEYS.items():
@@ -288,6 +302,20 @@ def load_voices_config(config_dir: str | pathlib.Path | None = None) -> dict[str
         voice_name = profile.get("voice_name")
         if voice_name is not None and not isinstance(voice_name, str):
             raise ConfigError(f"voices.yaml#{voice_key}.voice_name must be text or null")
+        if voice_name is not None and voice_name not in prebuilt:
+            raise ConfigError(
+                f"voices.yaml#{voice_key}.voice_name {voice_name!r} is not one of the "
+                f"{len(prebuilt)} prebuilt Gemini voices"
+            )
+        model = profile.get("model")
+        if model is not None:
+            if not isinstance(model, str):
+                raise ConfigError(f"voices.yaml#{voice_key}.model must be text or null")
+            if model not in probe_order:
+                raise ConfigError(
+                    f"voices.yaml#{voice_key}.model {model!r} must come from "
+                    "engines.gemini_tts.model_probe_order"
+                )
 
         fallback = _mapping(profile.get("fallback"), f"voices.yaml#{voice_key}.fallback")
         if fallback.get("engine") != "kokoro":
@@ -301,7 +329,7 @@ def load_voices_config(config_dir: str | pathlib.Path | None = None) -> dict[str
 
         accounts[account_id] = {
             "engine": "gemini_tts",
-            "model": profile.get("model"),
+            "model": model,
             "voice_name": voice_name,
             "language": "en",
             "style": style,
@@ -311,7 +339,11 @@ def load_voices_config(config_dir: str | pathlib.Path | None = None) -> dict[str
     return {
         "schema_version": version,
         "engines": {
-            "gemini_tts": {"model_probe_order": probe_order},
+            "gemini_tts": {
+                "model_probe_order": probe_order,
+                "prebuilt_voices": prebuilt,
+                "audition_candidates": candidates,
+            },
             "kokoro": {"role": kokoro["role"], "version": kokoro.get("version")},
         },
         "accounts": accounts,

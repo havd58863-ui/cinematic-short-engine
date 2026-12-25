@@ -44,3 +44,14 @@ make fetch-openmontage
 - `status.json`: صورة واحدة للحالة الحالية تُستبدل كتابةً ذرّية، فيها `state` و`elapsed_seconds` وحالة كل مرحلة.
 
 التشغيل الحقيقي (`--live`) يفحص المفاتيح الستة كلها قبل أي صرف، ويرسل تنبيهًا واحدًا إلى Telegram عند فشل أي مرحلة دون أن يغيّر النتيجة. مجلد التشغيل مقفول بـ `.run.lock`، فرصد ثانٍ على المجلد نفسه يُرفض بدل أن يتداخل مع الأول.
+
+## أول تشغيل من تبويب Actions
+
+التشغيل اليدوي فقط عبر `.github/workflows/run-pipeline.yml`؛ لا push ولا schedule، فلا يبدأ شيء ولا يُستهلك رصيد حتى يضغط المالك.
+
+1. قبل أي تشغيل حيّ، ثبّت الصوت: `probe-voices` (بلا شبكة) يطبع لكل حساب ما هو غير مقفل، وماذا يستخدم بدلًا منه، والوصية الجاهزة للصق. `probe-voices --live --voice Charon` ينتج عيّنة لكل حساب في `runs/voice-probe/` ويذكر الموديل الذي أجاب، فتُقفل `model` و`voice_name` في `config/voices.yaml` ويُعاد `validate-config` ثم `probe-voices --strict`. `voice_name` الفارغ يمنع التشغيل الحيّ قبل أي صرف؛ `model` الفارغ لا يمنعه لأن المزوّد يمشي على `model_probe_order`.
+2. **offline أولًا:** من تبويب Actions اختر `Run pipeline (manual)` ثم `mode: offline` والحساب والمدة (5-8). هذا التشغيل يعمل بلا مفاتيح وبلا شبكة داخل حاوية `core`، وينتج الملفات الأربعة.
+3. **live بعد نجاح offline:** أعد الإطلاق مع `mode: live`. المفاتيح الستة تُمرّر إلى الحاوية عبر ملف بيئة بصلاحية 0600 ولا تُطبع قيمها في السجل؛ أي مفتاح ناقص يوقف التشغيل قبل الصرف ويسمّي المتغيّر.
+4. نتيجة كل تشغيل تُرفع كـ Artifact باسم `run-<run_id>` وتحوي `run_manifest.json` و`events.jsonl` و`status.json` و`quality.json` وسجل الحاوية.
+
+كل حساب له مجموعة concurrency خاصة (`cinematic-<account>`) مع `cancel-in-progress: false`، فتشغيل ثانٍ على الحساب نفسه ينتظر بدل أن يتداخل.
