@@ -12,6 +12,7 @@ from engine.config import (
     load_models_config,
     load_quality_gates_config,
     load_reactor_config,
+    load_references_config,
     load_voices_config,
     validate_configuration,
 )
@@ -39,8 +40,10 @@ def test_configuration_validation_passes() -> None:
         "voices": 1,
         "quality_gates": 1,
         "reactor": 1,
+        "references": 1,
     }
     assert result["reactor"]["default_model"] == "reactor/longlive-v2"
+    assert result["references"]["default_model"] == "@cf/black-forest-labs/flux-2-klein-4b"
     assert "@sha256:" in result["writer_model"]
 
 
@@ -226,3 +229,79 @@ def test_reactor_refuses_a_token_that_expires_before_the_session_cap(
 
     with pytest.raises(ConfigError, match="must outlast"):
         load_reactor_config(_edit_reactor(config_copy, mutate))
+
+
+def test_references_config_loads_the_live_models() -> None:
+    config = load_references_config()
+
+    assert config["cloudflare"]["default_model"] == "@cf/black-forest-labs/flux-2-klein-4b"
+    assert config["cloudflare"]["account_env"] == "CLOUDFLARE_ACCOUNT_ID"
+    assert config["cloudflare"]["token_env"] == "CLOUDFLARE_API_TOKEN"
+    assert set(config["cloudflare"]["models"]) == {
+        "@cf/black-forest-labs/flux-2-klein-4b",
+        "@cf/black-forest-labs/flux-2-klein-9b",
+        "@cf/black-forest-labs/flux-1-schnell",
+    }
+    schnell = config["cloudflare"]["models"]["@cf/black-forest-labs/flux-1-schnell"]
+    assert schnell["steps"] == 4
+    assert schnell["transport"] == "json"
+    klein = config["cloudflare"]["models"]["@cf/black-forest-labs/flux-2-klein-4b"]
+    assert klein["transport"] == "multipart"
+    assert klein["steps"] is None
+    assert (klein["width"], klein["height"]) == (1024, 1024)
+
+
+def _edit_references(config_copy: pathlib.Path, mutate) -> pathlib.Path:
+    path = config_copy / "references.yaml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    mutate(document)
+    path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    return config_copy
+
+
+def test_references_refuses_a_default_outside_the_model_list(config_copy: pathlib.Path) -> None:
+    def mutate(document: dict) -> None:
+        document["cloudflare"]["default_model"] = "@cf/black-forest-labs/flux-9-ultra"
+
+    with pytest.raises(ConfigError, match="not in the model list"):
+        load_references_config(_edit_references(config_copy, mutate))
+
+
+def test_references_refuses_a_model_without_the_cloudflare_prefix(config_copy: pathlib.Path) -> None:
+    def mutate(document: dict) -> None:
+        document["cloudflare"]["models"]["flux-1-schnell"] = {"steps": None}
+
+    with pytest.raises(ConfigError, match="must start with @cf/"):
+        load_references_config(_edit_references(config_copy, mutate))
+
+
+def test_references_refuses_steps_outside_the_documented_range(config_copy: pathlib.Path) -> None:
+    def mutate(document: dict) -> None:
+        document["cloudflare"]["models"]["@cf/black-forest-labs/flux-1-schnell"]["steps"] = 12
+
+    with pytest.raises(ConfigError, match="within 1..8"):
+        load_references_config(_edit_references(config_copy, mutate))
+
+
+def test_references_refuses_an_unknown_transport(config_copy: pathlib.Path) -> None:
+    def mutate(document: dict) -> None:
+        document["cloudflare"]["models"]["@cf/black-forest-labs/flux-1-schnell"]["transport"] = "grpc"
+
+    with pytest.raises(ConfigError, match="transport must be one of"):
+        load_references_config(_edit_references(config_copy, mutate))
+
+
+def test_references_refuses_steps_on_a_multipart_model(config_copy: pathlib.Path) -> None:
+    def mutate(document: dict) -> None:
+        document["cloudflare"]["models"]["@cf/black-forest-labs/flux-2-klein-4b"]["steps"] = 4
+
+    with pytest.raises(ConfigError, match="fix steps at 4"):
+        load_references_config(_edit_references(config_copy, mutate))
+
+
+def test_references_refuses_a_dimension_outside_the_range(config_copy: pathlib.Path) -> None:
+    def mutate(document: dict) -> None:
+        document["cloudflare"]["models"]["@cf/black-forest-labs/flux-2-klein-9b"]["width"] = 0
+
+    with pytest.raises(ConfigError, match="width must be an integer within 1..4096"):
+        load_references_config(_edit_references(config_copy, mutate))

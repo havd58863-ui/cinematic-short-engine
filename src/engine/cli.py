@@ -86,7 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
     pipeline.add_argument(
         "--live",
         action="store_true",
-        help="Use Ollama, Reactor and Telegram instead of the local stubs (needs keys)",
+        help="Use Ollama, Reactor shots, Cloudflare references and Telegram (needs keys)",
     )
     pipeline.add_argument("--allow-fallback", action="store_true", help="Allow the Kokoro fallback")
     pipeline.add_argument("--approval", default="approved", choices=["approved", "rejected"])

@@ -1,0 +1,34 @@
+schema_version: 1
+# Live reference images come from Cloudflare Workers AI, whose REST endpoint is
+# https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}
+# (verified against developers.cloudflare.com and the published model schemas on
+# 2026-12-25). Keys are read from the environment only: CLOUDFLARE_ACCOUNT_ID and
+# CLOUDFLARE_API_TOKEN.
+#
+# The transport is per model, because the published input schemas differ:
+#   * flux-2-klein-* require {"required": ["multipart"]} — a multipart/form-data
+#     body even for a prompt alone, with `steps` fixed at 4 and not adjustable.
+#   * flux-1-schnell accepts application/json with prompt (<=2048 chars) and
+#     steps (1..8, default 4).
+cloudflare:
+  base_url: https://api.cloudflare.com/client/v4
+  account_env: CLOUDFLARE_ACCOUNT_ID
+  token_env: CLOUDFLARE_API_TOKEN
+  # Cheapest tier first; the default must be one of the models listed below.
+  default_model: "@cf/black-forest-labs/flux-2-klein-4b"
+  models:
+    "@cf/black-forest-labs/flux-2-klein-4b":
+      transport: multipart
+      # The published multipart schema is untyped, so width/height are the fields
+      # this engine sends beside the prompt; set them to null to send prompt only.
+      width: 1024
+      height: 1024
+    "@cf/black-forest-labs/flux-2-klein-9b":
+      transport: multipart
+      width: 1024
+      height: 1024
+    "@cf/black-forest-labs/flux-1-schnell":
+      transport: json
+      # flux-1-schnell documents prompt, seed and steps (1..8, default 4).
+      steps: 4
+  timeout_seconds: 120

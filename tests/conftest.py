@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import shutil
 from collections.abc import Callable, Mapping
@@ -211,6 +212,33 @@ class StubTransport:
         if isinstance(item, Exception):
             raise item
         return item
+
+    def request_bytes(
+        self,
+        method: str,
+        url: str,
+        payload: Mapping[str, Any] | bytes | None = None,
+        *,
+        timeout: float,
+        headers: Mapping[str, str] | None = None,
+    ) -> bytes:
+        self.calls.append(
+            {
+                "method": method,
+                "url": url,
+                "payload": payload,
+                "timeout": timeout,
+                "headers": headers,
+            }
+        )
+        if not self._responses:
+            raise AssertionError("StubTransport ran out of queued responses")
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        if isinstance(item, bytes):
+            return item
+        return json.dumps(item).encode("utf-8")
 
 
 @pytest.fixture()

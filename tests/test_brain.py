@@ -1,11 +1,14 @@
 """Offline tests for the Ollama client and the bounded write/repair loop."""
 
+import io
 import json
+import urllib.error
 
 import pytest
 
+from engine.brain import transport as transport_module
 from engine.brain.ollama import OllamaClient, OllamaError
-from engine.brain.transport import TransportError
+from engine.brain.transport import TransportError, UrllibTransport
 from engine.brain.writing import (
     ScriptWriter,
     WritingFailed,
@@ -196,3 +199,18 @@ def test_script_text_flattens_every_field() -> None:
     text = script_text(script)
     assert script["title"] in text
     assert filler("m", 70) in text
+
+
+def test_the_transport_keeps_the_http_status_and_the_error_body(monkeypatch) -> None:
+    body = b'{"success":false,"errors":[{"code":5006,"message":"daily quota exceeded"}]}'
+
+    def refuse(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 429, "Too Many Requests", {}, io.BytesIO(body))
+
+    monkeypatch.setattr(transport_module.urllib.request, "urlopen", refuse)
+
+    with pytest.raises(TransportError) as caught:
+        UrllibTransport().request_json("POST", "https://example.test/run", {"prompt": "x"}, timeout=5)
+
+    assert caught.value.status == 429
+    assert "daily quota exceeded" in str(caught.value)
