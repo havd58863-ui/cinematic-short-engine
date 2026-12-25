@@ -124,7 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
     pipeline.add_argument(
         "--live",
         action="store_true",
-        help="Use Ollama, Reactor shots, Cloudflare references and Telegram (needs keys)",
+        help="Use Reactor, Cloudflare and Telegram (needs keys); the writer follows --script-mode",
     )
     pipeline.add_argument("--allow-fallback", action="store_true", help="Allow the Kokoro fallback")
     pipeline.add_argument("--approval", default="approved", choices=["approved", "rejected"])
@@ -139,6 +139,17 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         choices=["auto", "realesrgan", "ffmpeg", "none"],
         help="auto prefers Real-ESRGAN when REALESRGAN_BIN is set, else FFmpeg",
+    )
+    pipeline.add_argument(
+        "--script-mode",
+        default="auto",
+        choices=["auto", "ollama", "stub", "file"],
+        help="auto: stub when offline, Ollama when live; stub/file skip Ollama (no server on CI)",
+    )
+    pipeline.add_argument(
+        "--script-file",
+        default=None,
+        help="Script JSON to replay; only with --script-mode file",
     )
     pipeline.add_argument("--no-resume", action="store_true")
     pipeline.add_argument("--preset", default="veryfast")
@@ -198,9 +209,12 @@ def main(argv: list[str] | None = None) -> int:
                 "approval": args.approval,
                 "references": not args.no_references,
                 "upscaler": args.upscaler,
+                "script_mode": args.script_mode,
                 "resume": not args.no_resume,
                 "preset": args.preset,
             }
+            if args.script_file is not None:
+                values["script_file"] = args.script_file
             if args.brief is not None:
                 values["brief"] = args.brief
             if args.rejection_reason is not None:

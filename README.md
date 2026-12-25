@@ -49,9 +49,9 @@ make fetch-openmontage
 
 التشغيل اليدوي فقط عبر `.github/workflows/run-pipeline.yml`؛ لا push ولا schedule، فلا يبدأ شيء ولا يُستهلك رصيد حتى يضغط المالك.
 
-1. قبل أي تشغيل حيّ، ثبّت الصوت: `probe-voices` (بلا شبكة) يطبع لكل حساب ما هو غير مقفل، وماذا يستخدم بدلًا منه، والوصية الجاهزة للصق. `probe-voices --live --voice Charon` ينتج عيّنة لكل حساب في `runs/voice-probe/` ويذكر الموديل الذي أجاب، فتُقفل `model` و`voice_name` في `config/voices.yaml` ويُعاد `validate-config` ثم `probe-voices --strict`. `voice_name` الفارغ يمنع التشغيل الحيّ قبل أي صرف؛ `model` الفارغ لا يمنعه لأن المزوّد يمشي على `model_probe_order`.
+1. الصوتان مقفلان الآن بقرار المالك: `Charon` للحساب الأول و`Algieba` للحساب الثاني، والموديل `gemini-3.8-flash-tts` مع بقاء `gemini-3.8-flash-lite-tts` بديلًا تلقائيًا عند 429/نفاد الحصة، وKokoro احتياطًا أخيرًا بموافقة صريحة فقط. `probe-voices --strict` يجب أن يخرج بـ 0 قبل أي تشغيل حيّ. لتغيير صوت: `probe-voices --live --voice <name>` ينتج عيّنة لكل حساب في `runs/voice-probe/` ويذكر الموديل الذي أجاب، ثم تُحدَّث `voice_name`/`model` في `config/voices.yaml`.
 2. **offline أولًا:** من تبويب Actions اختر `Run pipeline (manual)` ثم `mode: offline` والحساب والمدة (5-8). هذا التشغيل يعمل بلا مفاتيح وبلا شبكة داخل حاوية `core`، وينتج الملفات الأربعة.
-3. **live بعد نجاح offline:** أعد الإطلاق مع `mode: live`. المفاتيح الستة تُمرّر إلى الحاوية عبر ملف بيئة بصلاحية 0600 ولا تُطبع قيمها في السجل؛ أي مفتاح ناقص يوقف التشغيل قبل الصرف ويسمّي المتغيّر.
+3. **live بعد نجاح offline:** أعد الإطلاق مع `mode: live`. المفاتيح الستة تُمرّر إلى الحاوية عبر ملف بيئة بصلاحية 0600 ولا تُطبع قيمها في السجل؛ أي مفتاح ناقص يوقف التشغيل قبل الصرف ويسمّي المتغيّر. مرحلة الكتابة تحتاج Ollama، وهو غير متاح على runner في GitHub، فاختر `script_mode: stub` (الافتراضي) لسكريبت صالح ومحكوم بميزانيات `writing_gate.yaml`، أو `script_mode: file` مع `script_file` يشير إلى ملف JSON جاهز داخل الصورة — بقية المراحل (Gemini TTS ثم Cloudflare ثم Reactor ثم FFmpeg ثم Telegram) تبقى حيّة في الحالتين.
 4. نتيجة كل تشغيل تُرفع كـ Artifact باسم `run-<run_id>` وتحوي `run_manifest.json` و`events.jsonl` و`status.json` و`quality.json` وسجل الحاوية.
 
 كل حساب له مجموعة concurrency خاصة (`cinematic-<account>`) مع `cancel-in-progress: false`، فتشغيل ثانٍ على الحساب نفسه ينتظر بدل أن يتداخل.

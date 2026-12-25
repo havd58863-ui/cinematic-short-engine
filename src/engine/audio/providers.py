@@ -108,13 +108,18 @@ class GeminiTTSProvider:
         )
 
     def candidates(self, profile: Mapping[str, Any], model: str | None) -> list[str]:
-        """The locked model wins; otherwise the probe order, de-duplicated."""
+        """An explicit model is the only candidate; a locked profile model leads the probe order.
+
+        Leading with the locked model keeps the rest of the order as the quota fallback, so a
+        locked model cannot turn a 429 into a failed voice stage.
+        """
         if model:
             return [str(model)]
+        order = list(dict.fromkeys(str(entry) for entry in self._probe_order))
         locked = profile.get("model")
-        if locked:
-            return [str(locked)]
-        return list(dict.fromkeys(str(m) for m in self._probe_order))
+        if not locked:
+            return order
+        return [str(locked), *[entry for entry in order if entry != str(locked)]]
 
     def synthesize(
         self,

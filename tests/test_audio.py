@@ -219,13 +219,47 @@ def test_every_candidate_failing_still_names_the_last_error(
     assert len(stub.calls) == 2
 
 
-def test_a_locked_model_never_probes(tmp_path: pathlib.Path, stub_transport) -> None:
+def test_a_locked_model_keeps_the_quota_fallback(tmp_path: pathlib.Path, stub_transport) -> None:
+    stub = stub_transport([TransportError("429 quota"), _gemini_reply()])
+    provider = GeminiTTSProvider(
+        load_voices_config(), transport=stub, environ={"GEMINI_API_KEY": "k"}
+    )
+
+    result = provider.synthesize(
+        _request(tmp_path), _profile(voice_name="Charon", model="gemini-3.8-flash-tts")
+    )
+
+    assert len(stub.calls) == 2
+    assert result.model == "gemini-3.8-flash-lite-tts"
+    assert result.attempts == 2
+    assert "429" in result.fallback_reason
+
+
+def test_an_explicit_model_never_probes(tmp_path: pathlib.Path, stub_transport) -> None:
     stub = stub_transport([TransportError("429 quota")])
     provider = GeminiTTSProvider(
         load_voices_config(), transport=stub, environ={"GEMINI_API_KEY": "k"}
     )
 
-    with pytest.raises(VoiceError, match="gemini-3.8-flash-tts"):
-        provider.synthesize(_request(tmp_path), _profile(voice_name="Charon", model="gemini-3.8-flash-tts"))
+    with pytest.raises(VoiceError, match="gemini-3.8-flash-lite-tts"):
+        provider.synthesize(
+            _request(tmp_path),
+            _profile(voice_name="Charon", model=None),
+            model="gemini-3.8-flash-lite-tts",
+        )
+
+    assert len(stub.calls) == 1
+
+
+def test_a_locked_model_stops_on_a_credential_error(tmp_path: pathlib.Path, stub_transport) -> None:
+    stub = stub_transport([TransportError("403 API key not valid")])
+    provider = GeminiTTSProvider(
+        load_voices_config(), transport=stub, environ={"GEMINI_API_KEY": "k"}
+    )
+
+    with pytest.raises(VoiceError, match="403"):
+        provider.synthesize(
+            _request(tmp_path), _profile(voice_name="Charon", model="gemini-3.8-flash-tts")
+        )
 
     assert len(stub.calls) == 1

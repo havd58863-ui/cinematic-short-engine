@@ -6,6 +6,7 @@ from engine.orchestrator.pipeline import (
     PipelineError,
     PipelineRequest,
     build_references_provider,
+    build_script_client,
     run_pipeline,
 )
 
@@ -15,5 +16,6 @@ __all__ = [
     "PipelineError",
     "PipelineRequest",
     "build_references_provider",
+    "build_script_client",
     "run_pipeline",
 ]
