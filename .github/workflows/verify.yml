@@ -23,6 +23,10 @@ jobs:
           python -m pip install --disable-pip-version-check uv==0.13.3
           uv venv .venv --python 3.12
           uv pip install --python .venv/bin/python -r requirements/locks/dev.txt
+      - name: Install FFmpeg for the media gates
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
       - name: Lint and test
         env:
           PYTHONPATH: src
