@@ -1,0 +1,206 @@
+# Manual, owner-triggered pipeline run. The only trigger is workflow_dispatch: no push,
+# no schedule, so nothing spends credit until a person starts a run from the Actions tab.
+name: Run pipeline (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      account:
+        description: "Account to run"
+        required: true
+        default: account_01_psychology
+        type: choice
+        options: [account_01_psychology, account_02_storytelling]
+      mode:
+        description: "offline = synthetic providers, no keys, no network; live = real providers and credit"
+        required: true
+        default: offline
+        type: choice
+        options: [offline, live]
+      duration:
+        description: "Clip length in seconds (5-8)"
+        required: true
+        default: "6"
+        type: string
+      brief:
+        description: "Story brief for the writing stage (blank = account default)"
+        required: false
+        default: ""
+        type: string
+      run_id:
+        description: "Run id (blank = gh-<account>-<mode>-<run number>)"
+        required: false
+        default: ""
+        type: string
+      allow_fallback:
+        description: "Allow the Kokoro voice fallback if Gemini TTS fails"
+        required: true
+        default: false
+        type: boolean
+      no_references:
+        description: "Skip the character and scene reference images"
+        required: true
+        default: false
+        type: boolean
+      upscaler:
+        description: "HD lift before the master"
+        required: true
+        default: auto
+        type: choice
+        options: [auto, realesrgan, ffmpeg, none]
+
+# One run per account: a second dispatch on the same account waits instead of
+# scribbling over the same run directory.
+concurrency:
+  group: cinematic-${{ inputs.account }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    name: ${{ inputs.account }} (${{ inputs.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and check the inputs
+        env:
+          INPUT_ACCOUNT: ${{ inputs.account }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_DURATION: ${{ inputs.duration }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -eu
+          case "$INPUT_DURATION" in
+            5|6|7|8) ;;
+            *) echo "::error::duration must be 5, 6, 7 or 8 seconds"; exit 1 ;;
+          esac
+          run_id="${INPUT_RUN_ID:-gh-${INPUT_ACCOUNT}-${INPUT_MODE}-${GITHUB_RUN_NUMBER}}"
+          case "$run_id" in
+            *[!a-z0-9-]*) echo "::error::run_id may only use a-z, 0-9 and '-'"; exit 1 ;;
+          esac
+          echo "RUN_ID=$run_id" >> "$GITHUB_ENV"
+          echo "RUN_DIR=runs/$run_id" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the core image
+        run: |
+          docker buildx build --load \
+            --file docker/Dockerfile \
+            --build-arg REQUIREMENTS_LOCK=requirements/locks/core.txt \
+            --tag cinematic-short-engine-core:run \
+            --cache-from type=gha,scope=core \
+            --cache-to type=gha,mode=max,scope=core \
+            .
+
+      # Secrets reach the container through a 0600 env file, never through the command
+      # line, so no value can appear in the job log. Offline runs get no secrets at all.
+      - name: Prepare the live environment file
+        if: inputs.mode == 'live'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REACTOR_API_KEY: ${{ secrets.REACTOR_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -eu
+          umask 077
+          : > "$RUNNER_TEMP/live.env"
+          missing=""
+          for name in \
+            CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_TOKEN GEMINI_API_KEY \
+            REACTOR_API_KEY TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID; do
+            value="$(printenv "$name" || true)"
+            if [ -z "$value" ]; then
+              missing="$missing $name"
+              continue
+            fi
+            printf '%s=%s\n' "$name" "$value" >> "$RUNNER_TEMP/live.env"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::missing live secrets:$missing"
+            exit 1
+          fi
+          chmod 600 "$RUNNER_TEMP/live.env"
+          echo "LIVE_ENV_FILE=$RUNNER_TEMP/live.env" >> "$GITHUB_ENV"
+          echo "live secrets: 6 of 6 present (values are not printed)" >> "$GITHUB_STEP_SUMMARY"
+
+      # A live run cannot speak with a null voice_name, so fail before spending anything.
+      - name: Check the voice profile is locked
+        if: inputs.mode == 'live'
+        run: |
+          set +e
+          docker run --rm --network none --entrypoint cinematic-engine \
+            cinematic-short-engine-core:run probe-voices --strict --account '${{ inputs.account }}' --json \
+            > "$RUNNER_TEMP/probe.json" 2>&1
+          status=$?
+          cat "$RUNNER_TEMP/probe.json"
+          if [ "$status" -ne 0 ]; then
+            echo "::error::the voice profile is not locked; run probe-voices --live --voice <name>, paste the snippet into config/voices.yaml and re-run validate-config"
+            exit 1
+          fi
+
+      - name: Run the pipeline in the core image
+        env:
+          MODE: ${{ inputs.mode }}
+          BRIEF: ${{ inputs.brief }}
+          ACCOUNT: ${{ inputs.account }}
+          DURATION: ${{ inputs.duration }}
+          UPSCALER: ${{ inputs.upscaler }}
+          ALLOW_FALLBACK: ${{ inputs.allow_fallback }}
+          NO_REFERENCES: ${{ inputs.no_references }}
+        run: |
+          set +e
+          mkdir -p "$RUN_DIR"
+          args=(run-pipeline --json --account "$ACCOUNT" --run-id "$RUN_ID")
+          args+=(--duration "$DURATION" --upscaler "$UPSCALER")
+          [ "$MODE" = "live" ] && args+=(--live)
+          [ "$ALLOW_FALLBACK" = "true" ] && args+=(--allow-fallback)
+          [ "$NO_REFERENCES" = "true" ] && args+=(--no-references)
+          [ -n "$BRIEF" ] && args+=(--brief "$BRIEF")
+          isolation=(--network none)
+          if [ "$MODE" = "live" ]; then
+            isolation=(--env-file "$LIVE_ENV_FILE")
+          fi
+          docker run --rm --init \
+            --user "$(id -u):$(id -g)" \
+            "${isolation[@]}" \
+            --volume "$PWD/runs:/app/runs" \
+            cinematic-short-engine-core:run "${args[@]}" \
+            > "$RUNNER_TEMP/pipeline.log" 2>&1
+          status=$?
+          echo "PIPELINE_EXIT=$status" >> "$GITHUB_ENV"
+          exit 0
+
+      - name: Show the pipeline result
+        if: always()
+        run: |
+          echo "run_id: $RUN_ID"
+          echo "exit: ${PIPELINE_EXIT:-unknown}"
+          tail -n 80 "$RUNNER_TEMP/pipeline.log" 2>/dev/null || true
+
+      - name: Upload the run outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-${{ env.RUN_ID }}
+          path: |
+            ${{ env.RUN_DIR }}/run_manifest.json
+            ${{ env.RUN_DIR }}/events.jsonl
+            ${{ env.RUN_DIR }}/status.json
+            ${{ env.RUN_DIR }}/quality.json
+            ${{ runner.temp }}/pipeline.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Fail when the pipeline did not succeed
+        if: env.PIPELINE_EXIT != '0'
+        run: |
+          echo "::error::the pipeline exited with ${PIPELINE_EXIT}; see the run artifact for the log"
+          exit 1
