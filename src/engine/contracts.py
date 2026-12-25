@@ -34,11 +34,12 @@ class StageName(StrEnum):
     IDEA_SELECTION = "03_idea_selection"
     SCRIPT = "04_script"
     DIRECTION = "05_direction"
-    GENERATION = "06_generation"
-    VOICE = "07_voice"
+    VOICE = "06_voice"
+    GENERATION = "07_generation"
     EDIT = "08_edit"
     QUALITY = "09_quality"
-    DELIVERY = "10_delivery"
+    APPROVAL = "10_approval"
+    DELIVERY = "11_delivery"
 
 
 class StageStatus(StrEnum):

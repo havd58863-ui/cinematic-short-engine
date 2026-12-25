@@ -19,6 +19,7 @@ from pydantic import Field
 from engine.brain.transport import Transport, TransportError, UrllibTransport
 from engine.config import load_voices_config
 from engine.contracts import AccountId, StrictModel
+from engine.edit.render import require_binary, run_media_command
 
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 API_KEY_ENVS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
@@ -33,6 +34,7 @@ class VoiceRequest(StrictModel):
     account: AccountId
     text: str = Field(min_length=1, max_length=20000)
     output_path: pathlib.Path
+    seconds: float | None = Field(default=None, gt=0, le=600)
 
 
 class SynthesisResult(StrictModel):
@@ -195,6 +197,59 @@ class KokoroProvider:
         )
 
 
+class StubTTSProvider:
+    """Offline voice: a real, deterministic tone of the requested length."""
+
+    name = "stub"
+
+    def __init__(self, *, ffmpeg: str | None = None) -> None:
+        self._ffmpeg = ffmpeg
+
+    def synthesize(
+        self,
+        request: VoiceRequest,
+        profile: Mapping[str, Any] | None = None,
+        *,
+        model: str | None = None,
+    ) -> SynthesisResult:
+        binary = self._ffmpeg or require_binary("ffmpeg")
+        seconds = request.seconds or 5.0
+        request.output_path.parent.mkdir(parents=True, exist_ok=True)
+        run_media_command(
+            [
+                binary,
+                "-hide_banner",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=frequency=220:sample_rate=48000:duration={seconds:.3f}",
+                "-af",
+                "volume=-20dB",
+                "-t",
+                f"{seconds:.3f}",
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+                "-c:a",
+                "pcm_s16le",
+                str(request.output_path),
+            ]
+        )
+        written = request.output_path.stat().st_size
+        if written == 0:
+            raise VoiceError("Stub voice produced an empty file")
+        return SynthesisResult(
+            account=request.account,
+            engine=self.name,
+            voice="stub-tone",
+            path=str(request.output_path),
+            bytes_written=written,
+        )
+
+
 class VoiceSynthesizer:
     """One entry point for the voice stage; the fallback is announced, never silent."""
 
@@ -205,20 +260,25 @@ class VoiceSynthesizer:
         transport: Transport | None = None,
         environ: Mapping[str, str] | None = None,
         allow_fallback: bool = False,
+        offline: bool = False,
         timeout: float = 90.0,
     ) -> None:
         self.config = load_voices_config(config_dir)
         self._allow_fallback = allow_fallback
+        self._offline = offline
         self._gemini = GeminiTTSProvider(
             self.config, transport=transport, environ=environ, timeout=timeout
         )
         self._kokoro = KokoroProvider(
             transport=transport, environ=environ, approved=allow_fallback, timeout=timeout
         )
+        self._stub = StubTTSProvider()
 
     def synthesize(
         self, request: VoiceRequest, *, model: str | None = None
     ) -> SynthesisResult:
+        if self._offline:
+            return self._stub.synthesize(request)
         profile = self.config["accounts"][request.account.value]
         try:
             return self._gemini.synthesize(request, profile, model=model)

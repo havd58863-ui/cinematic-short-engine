@@ -1,0 +1,61 @@
+"""Deterministic local writer: a valid script with no model server.
+
+The offline pipeline and the tests use it. It fills the spoken beats from the
+budgets locked in `writing_gate.yaml`, so validation passes for the right
+reasons — word counts, beat budgets and DNA separation are still enforced —
+instead of being bypassed.
+"""
+
+from __future__ import annotations
+
+import pathlib
+from typing import Any
+
+from engine.brain.ollama import OllamaReply
+from engine.contracts import AccountId
+from engine.validation import load_script_constraints
+
+_FIXED_FIELDS = {
+    "title": "The Local Slice",
+    "hook_family": "recognition",
+    "visual_metaphor": "A phone glowing face-up in an empty room at night.",
+    "world": "A quiet northern town under low grey light.",
+    "hero_shot": "A lone figure waiting at a rain-bright window.",
+}
+
+
+class StubScriptClient:
+    """Same surface as `OllamaClient.generate_json`, without a network."""
+
+    def __init__(
+        self, *, account: AccountId | str = AccountId.PSYCHOLOGY, config_dir: str | pathlib.Path | None = None
+    ) -> None:
+        self._account = AccountId(str(account))
+        self._constraints = load_script_constraints(self._account, config_dir=config_dir)
+        self.model = "stub"
+        self.calls: list[str] = []
+
+    @property
+    def constraints(self):
+        return self._constraints
+
+    @staticmethod
+    def _filler(field: str, count: int) -> str:
+        prefix = "".join(character for character in field if character.isalpha())[:2] or "xx"
+        return " ".join(f"{prefix}{index}" for index in range(count)) + "."
+
+    def script(self) -> dict[str, Any]:
+        script: dict[str, Any] = {"account": self._account.value}
+        for field in self._constraints.required_fields:
+            budget = self._constraints.beat_budgets.get(field)
+            if budget is not None:
+                script[field] = self._filler(field, budget.min_words)
+            else:
+                script[field] = _FIXED_FIELDS.get(
+                    field, f"{field.replace('_', ' ').capitalize()} placeholder for the local run."
+                )
+        return script
+
+    def generate_json(self, prompt: str, *, seed: int = 0) -> OllamaReply:
+        self.calls.append(prompt)
+        return OllamaReply(model=self.model, payload=self.script(), attempts=1)

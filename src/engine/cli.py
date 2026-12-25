@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from engine.config import ConfigError, list_accounts, load_account, validate_configuration
 from engine.contracts import AccountId
 from engine.edit.render import MediaError
+from engine.orchestrator import PipelineError, PipelineRequest, run_pipeline
 from engine.toolchain import diagnose, validate_toolchain_manifest
 from engine.vertical_slice import SliceError, SliceRequest, run_slice
 
@@ -70,6 +71,29 @@ def build_parser() -> argparse.ArgumentParser:
     slice_cmd.add_argument("--no-resume", action="store_true", help="Ignore an existing manifest")
     slice_cmd.add_argument("--preset", default="veryfast", help="libx264 preset")
     slice_cmd.add_argument("--json", action="store_true")
+
+    pipeline = sub.add_parser(
+        "run-pipeline",
+        help="Run the full chain (write -> shots -> cut -> gates -> approval -> delivery)",
+    )
+    pipeline.add_argument(
+        "--account", default=AccountId.PSYCHOLOGY.value, choices=[a.value for a in AccountId]
+    )
+    pipeline.add_argument("--output-dir", type=pathlib.Path, help="Defaults to runs/<run-id>")
+    pipeline.add_argument("--run-id", default="pipeline-local")
+    pipeline.add_argument("--brief", default=None, help="Story brief for the writing stage")
+    pipeline.add_argument("--duration", type=float, default=6.0, help="Seconds, 5-8")
+    pipeline.add_argument(
+        "--live",
+        action="store_true",
+        help="Use Ollama, Reactor and Telegram instead of the local stubs (needs keys)",
+    )
+    pipeline.add_argument("--allow-fallback", action="store_true", help="Allow the Kokoro fallback")
+    pipeline.add_argument("--approval", default="approved", choices=["approved", "rejected"])
+    pipeline.add_argument("--rejection-reason", default=None)
+    pipeline.add_argument("--no-resume", action="store_true")
+    pipeline.add_argument("--preset", default="veryfast")
+    pipeline.add_argument("--json", action="store_true")
     return parser
 
 
@@ -100,12 +124,33 @@ def main(argv: list[str] | None = None) -> int:
             )
             result = run_slice(request)
             exit_code = 0 if result["ok"] else 1
+        elif args.command == "run-pipeline":
+            values = {
+                "account": AccountId(args.account),
+                "output_dir": args.output_dir or pathlib.Path("runs") / args.run_id,
+                "run_id": args.run_id,
+                "duration_seconds": args.duration,
+                "offline": not args.live,
+                "allow_fallback": args.allow_fallback,
+                "approval": args.approval,
+                "resume": not args.no_resume,
+                "preset": args.preset,
+            }
+            if args.brief is not None:
+                values["brief"] = args.brief
+            if args.rejection_reason is not None:
+                values["rejection_reason"] = args.rejection_reason
+            result = run_pipeline(PipelineRequest(**values))
+            if result["waiting_approval"]:
+                exit_code = 4
+            else:
+                exit_code = 0 if result["ok"] else 1
         else:  # pragma: no cover - argparse enforces the commands above
             raise AssertionError(args.command)
     except ConfigError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-    except SliceError as exc:
+    except (SliceError, PipelineError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     except MediaError as exc:

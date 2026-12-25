@@ -1,0 +1,602 @@
+"""The full pipeline: write -> direct -> speak -> shoot -> cut -> gate -> approve -> deliver.
+
+Every stage writes into a resumable `RunManifest`, and each provider sits behind
+an interface with a local stub, so `--offline` runs the whole chain with no
+internet, no keys and no paid call. A human approval gate sits between the
+quality gates and delivery; a rejection stops the run with its written reason.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic import Field
+
+from engine.approvals import (
+    APPROVALS_NAME,
+    ApprovalChannel,
+    ApprovalError,
+    ApprovalRequest,
+    StubApprovalChannel,
+    TelegramApprovalChannel,
+    latest_approval,
+    load_approvals,
+    record_approval,
+)
+from engine.audio.mastering import master_audio
+from engine.audio.providers import SynthesisResult, VoiceError, VoiceRequest, VoiceSynthesizer
+from engine.brain.ollama import OllamaClient, OllamaError
+from engine.brain.stub import StubScriptClient
+from engine.brain.writing import ScriptWriter, WritingFailed, script_text
+from engine.contracts import (
+    EDL,
+    AccountId,
+    ApprovalDecision,
+    ElementDecision,
+    ElementKind,
+    RunManifest,
+    StageName,
+    StageResult,
+    StageStatus,
+    Storyboard,
+    StoryboardShot,
+    StrictModel,
+    SubtitleCue,
+)
+from engine.edit.render import MediaError, render_edl
+from engine.qa.gates import run_quality_gates
+from engine.stages import (
+    MANIFEST_NAME,
+    StageOutcome,
+    StageRunner,
+    build_provenance,
+    load_manifest,
+    now,
+    run_stages,
+    write_manifest,
+)
+from engine.validation import load_script_constraints
+from engine.visuals.shots import (
+    ReactorProvider,
+    ShotError,
+    ShotProvider,
+    ShotRequest,
+    StubShotProvider,
+)
+
+REQUEST_NAME = "pipeline_request.json"
+SCRIPT_NAME = "script.json"
+STORYBOARD_NAME = "storyboard.json"
+EDL_NAME = "edl.json"
+CUES_NAME = "cues.json"
+AUDIO_NAME = "voice.wav"
+MASTERED_NAME = "voice_mastered.wav"
+SHOTS_NAME = "shots.json"
+SHOTS_DIR = "shots"
+VIDEO_NAME = "final.mp4"
+QUALITY_NAME = "quality.json"
+DELIVERY_NAME = "delivery.json"
+SHOT_COUNT = 3
+
+STAGES: tuple[StageName, ...] = (
+    StageName.SCRIPT,
+    StageName.DIRECTION,
+    StageName.VOICE,
+    StageName.GENERATION,
+    StageName.EDIT,
+    StageName.QUALITY,
+    StageName.APPROVAL,
+    StageName.DELIVERY,
+)
+
+
+class PipelineError(RuntimeError):
+    """The request cannot run against the state in the output directory."""
+
+
+class PipelineRequest(StrictModel):
+    account: AccountId = AccountId.PSYCHOLOGY
+    output_dir: pathlib.Path
+    run_id: str = Field(default="pipeline-local", min_length=4, max_length=120)
+    brief: str = Field(
+        default="Why waiting for certainty quietly becomes the decision.",
+        min_length=8,
+        max_length=4000,
+    )
+    duration_seconds: float = Field(default=6.0, ge=5, le=8)
+    offline: bool = True
+    allow_fallback: bool = False
+    approval: str = Field(default="approved", pattern="^(approved|rejected)$")
+    rejection_reason: str = (
+        "The local stub rejected this cut to prove the gate records a written reason."
+    )
+    resume: bool = True
+    preset: str = Field(default="veryfast", min_length=1, max_length=20)
+
+
+@dataclass
+class PipelineContext:
+    request: PipelineRequest
+    script_client: Any
+    voice: VoiceSynthesizer
+    shots: ShotProvider
+    approvals: ApprovalChannel
+    approval_timeout: float = 900.0
+
+    @property
+    def output(self) -> pathlib.Path:
+        return self.request.output_dir
+
+
+def _read_json(path: pathlib.Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _read_cues(path: pathlib.Path) -> list[SubtitleCue]:
+    return [SubtitleCue.model_validate(entry) for entry in _read_json(path)]
+
+
+def _write_json(path: pathlib.Path, payload: Any) -> None:
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _sanitize(text: str, limit: int = 180) -> str:
+    cleaned = " ".join(str(text).replace("{", " ").replace("}", " ").replace("\\", " ").split())
+    return cleaned[:limit] or "The line continues without words."
+
+
+def _failed(stage: StageName, error: str) -> StageOutcome:
+    return StageOutcome(result=StageResult(stage=stage, status=StageStatus.FAILED, error=error))
+
+
+def _beat_fields(account: AccountId) -> list[str]:
+    spoken = load_script_constraints(account).spoken_fields
+    picks = (spoken[0], spoken[len(spoken) // 2], spoken[-1])
+    return list(dict.fromkeys(picks))
+
+
+def _stage_script(ctx: PipelineContext) -> StageOutcome:
+    stage = StageName.SCRIPT
+    try:
+        draft = ScriptWriter(ctx.script_client, account=ctx.request.account).write(ctx.request.brief)
+    except (WritingFailed, OllamaError) as exc:
+        return _failed(stage, f"writing failed: {exc}")
+    _write_json(ctx.output / SCRIPT_NAME, draft.script)
+    return StageOutcome(
+        result=StageResult(
+            stage=stage,
+            status=StageStatus.COMPLETED,
+            artifacts=[SCRIPT_NAME],
+            metrics={
+                "attempts": draft.attempts,
+                "script_words": len(script_text(draft.script).split()),
+                "seconds": draft.elapsed_seconds,
+            },
+        ),
+        artifacts=[SCRIPT_NAME],
+    )
+
+
+def _stage_direction(ctx: PipelineContext) -> StageOutcome:
+    stage = StageName.DIRECTION
+    script = _read_json(ctx.output / SCRIPT_NAME)
+    beats = _beat_fields(ctx.request.account)
+    total = ctx.request.duration_seconds
+    segment = round(total / SHOT_COUNT, 3)
+    durations = [segment, segment, round(total - 2 * segment, 3)]
+
+    shots, elements, cues = [], [], []
+    start = 0.0
+    for index, beat in enumerate(beats):
+        text = _sanitize(script.get(beat, ""))
+        shot_id = f"shot_{index + 1:02d}_{beat}"
+        shots.append(
+            StoryboardShot(
+                index=index,
+                name=shot_id,
+                prompt=f"{beat.replace('_', ' ')} beat: {text}",
+                duration_seconds=durations[index],
+            )
+        )
+        elements.append(
+            ElementDecision(
+                kind=ElementKind.VIDEO,
+                name=shot_id,
+                why=f"Carries the {beat.replace('_', ' ')} beat with its own generated frame.",
+                narrative_function=beat,
+                start_seconds=round(start, 3),
+                duration_seconds=durations[index],
+                parameters={"path": str(ctx.output / SHOTS_DIR / f"{shot_id}.mp4"), "fit": "cover"},
+            )
+        )
+        cues.append(
+            SubtitleCue(
+                index=index,
+                start_seconds=round(start + 0.2, 3),
+                end_seconds=round(start + durations[index] - 0.2, 3),
+                text=text,
+            )
+        )
+        start += durations[index]
+
+    storyboard = Storyboard(
+        account=ctx.request.account,
+        shots=shots,
+        continuity_notes="One generated shot per beat, cut in order with no gaps.",
+    )
+    edl = EDL(
+        account=ctx.request.account, elements=elements, total_duration_seconds=round(total, 3)
+    )
+    _write_json(ctx.output / STORYBOARD_NAME, storyboard.model_dump(mode="json"))
+    _write_json(ctx.output / EDL_NAME, edl.model_dump(mode="json"))
+    _write_json(ctx.output / CUES_NAME, [cue.model_dump(mode="json") for cue in cues])
+    artifacts = [STORYBOARD_NAME, EDL_NAME, CUES_NAME]
+    return StageOutcome(
+        result=StageResult(
+            stage=stage,
+            status=StageStatus.COMPLETED,
+            artifacts=artifacts,
+            metrics={"shots": len(shots), "cues": len(cues)},
+        ),
+        artifacts=artifacts,
+    )
+
+
+def _stage_voice(ctx: PipelineContext) -> StageOutcome:
+    stage = StageName.VOICE
+    script = _read_json(ctx.output / SCRIPT_NAME)
+    spoken = load_script_constraints(ctx.request.account).spoken_fields
+    text = " ".join(_sanitize(script.get(field, ""), limit=2000) for field in spoken).strip()
+    request = VoiceRequest(
+        account=ctx.request.account,
+        text=text,
+        output_path=ctx.output / AUDIO_NAME,
+        seconds=ctx.request.duration_seconds,
+    )
+    try:
+        synthesis: SynthesisResult = ctx.voice.synthesize(request)
+        master = master_audio(ctx.output / AUDIO_NAME, ctx.output / MASTERED_NAME)
+    except (VoiceError, MediaError) as exc:
+        return _failed(stage, f"voice failed: {exc}")
+    artifacts = [AUDIO_NAME, MASTERED_NAME]
+    return StageOutcome(
+        result=StageResult(
+            stage=stage,
+            status=StageStatus.COMPLETED,
+            artifacts=artifacts,
+            metrics={
+                "engine": synthesis.engine,
+                "fallback": bool(synthesis.fallback_reason),
+                "lufs_after": master.lufs_after,
+                "master_mode": master.mode,
+            },
+        ),
+        artifacts=artifacts,
+    )
+
+
+def _stage_generation(ctx: PipelineContext) -> StageOutcome:
+    stage = StageName.GENERATION
+    storyboard = Storyboard.model_validate(_read_json(ctx.output / STORYBOARD_NAME))
+    results = []
+    for shot in storyboard.shots:
+        request = ShotRequest(
+            account=ctx.request.account,
+            shot_id=shot.name,
+            prompt=shot.prompt,
+            duration_seconds=shot.duration_seconds,
+            output_path=ctx.output / SHOTS_DIR / f"{shot.name}.mp4",
+        )
+        try:
+            results.append(ctx.shots.generate(request))
+        except (ShotError, MediaError) as exc:
+            return _failed(stage, f"shot {shot.name} failed: {exc}")
+
+    _write_json(ctx.output / SHOTS_NAME, [result.model_dump(mode="json") for result in results])
+    rejected = [
+        f"{result.shot_id}: {'; '.join(result.check.issues)}"
+        for result in results
+        if not result.check.ok
+    ]
+    if rejected:
+        return _failed(stage, "shot checks failed: " + "; ".join(rejected))
+
+    artifacts = [SHOTS_NAME, *(f"{SHOTS_DIR}/{result.shot_id}.mp4" for result in results)]
+    return StageOutcome(
+        result=StageResult(
+            stage=stage,
+            status=StageStatus.COMPLETED,
+            artifacts=artifacts,
+            metrics={"shots": len(results), "provider": ctx.shots.name},
+        ),
+        artifacts=artifacts,
+    )
+
+
+def _stage_edit(ctx: PipelineContext) -> StageOutcome:
+    stage = StageName.EDIT
+    edl = EDL.model_validate(_read_json(ctx.output / EDL_NAME))
+    cues = _read_cues(ctx.output / CUES_NAME)
+    try:
+        render = render_edl(
+            edl,
+            cues,
+            ctx.output / MASTERED_NAME,
+            ctx.output / VIDEO_NAME,
+            preset=ctx.request.preset,
+        )
+    except MediaError as exc:
+        return _failed(stage, f"edit failed: {exc}")
+    artifacts = [VIDEO_NAME, pathlib.Path(render.subtitle_path).name]
+    return StageOutcome(
+        result=StageResult(
+            stage=stage,
+            status=StageStatus.COMPLETED,
+            artifacts=artifacts,
+            metrics={
+                "duration_seconds": render.duration_seconds,
+                "elements": render.elements,
+                "cues": render.cues,
+            },
+        ),
+        artifacts=artifacts,
+    )
+
+
+def _stage_quality(ctx: PipelineContext) -> StageOutcome:
+    stage = StageName.QUALITY
+    report = run_quality_gates(
+        ctx.output / VIDEO_NAME, expected_duration=ctx.request.duration_seconds
+    )
+    _write_json(ctx.output / QUALITY_NAME, report.model_dump(mode="json"))
+    metrics: dict[str, float | int | str | bool] = {"checks": len(report.checks)}
+    if report.loudness is not None:
+        metrics["loudness_lufs"] = report.loudness.integrated_lufs
+        metrics["true_peak_dbtp"] = report.loudness.true_peak_dbtp
+    if not report.ok:
+        return StageOutcome(
+            result=StageResult(
+                stage=stage,
+                status=StageStatus.FAILED,
+                artifacts=[QUALITY_NAME],
+                metrics=metrics,
+                error="; ".join(report.failures),
+            ),
+            artifacts=[QUALITY_NAME],
+        )
+    return StageOutcome(
+        result=StageResult(
+            stage=stage,
+            status=StageStatus.COMPLETED,
+            artifacts=[QUALITY_NAME],
+            metrics=metrics,
+        ),
+        artifacts=[QUALITY_NAME],
+    )
+
+
+def _stage_approval(ctx: PipelineContext) -> StageOutcome:
+    stage = StageName.APPROVAL
+    previous = latest_approval(ctx.output, ctx.request.run_id)
+    if previous is not None and previous.decision is ApprovalDecision.APPROVED:
+        return StageOutcome(
+            result=StageResult(
+                stage=stage,
+                status=StageStatus.COMPLETED,
+                artifacts=[APPROVALS_NAME],
+                metrics={"decision": "approved", "replayed": True, "approver": previous.approver},
+            ),
+            artifacts=[APPROVALS_NAME],
+        )
+
+    quality = _read_json(ctx.output / QUALITY_NAME)
+    request = ApprovalRequest(
+        run_id=ctx.request.run_id,
+        account=ctx.request.account,
+        summary=(
+            f"{ctx.request.account.value}: {ctx.request.duration_seconds:.0f}s vertical master "
+            f"ready for approval"
+        ),
+        video_path=ctx.output / VIDEO_NAME,
+        quality={
+            "ok": bool(quality.get("ok")),
+            "checks": len(quality.get("checks", [])),
+        },
+    )
+    try:
+        event = ctx.approvals.request(request, timeout=ctx.approval_timeout)
+    except ApprovalError as exc:
+        return _failed(stage, f"approval failed: {exc}")
+    record_approval(ctx.output, event)
+    if event.decision is ApprovalDecision.REJECTED:
+        return _failed(stage, f"approval rejected: {event.note}")
+
+    return StageOutcome(
+        result=StageResult(
+            stage=stage,
+            status=StageStatus.COMPLETED,
+            artifacts=[APPROVALS_NAME],
+            metrics={"decision": "approved", "replayed": False, "approver": event.approver},
+        ),
+        artifacts=[APPROVALS_NAME],
+    )
+
+
+def _stage_delivery(ctx: PipelineContext) -> StageOutcome:
+    stage = StageName.DELIVERY
+    required = (VIDEO_NAME, QUALITY_NAME, APPROVALS_NAME, SCRIPT_NAME)
+    missing = [name for name in required if not (ctx.output / name).is_file()]
+    if missing:
+        return _failed(stage, f"delivery is missing {', '.join(missing)}")
+    approved = [
+        event
+        for event in load_approvals(ctx.output)
+        if event.run_id == ctx.request.run_id and event.decision is ApprovalDecision.APPROVED
+    ]
+    if not approved:
+        return _failed(stage, "delivery needs an approved event in approvals.jsonl")
+
+    _write_json(
+        ctx.output / DELIVERY_NAME,
+        {
+            "run_id": ctx.request.run_id,
+            "account": ctx.request.account.value,
+            "video": VIDEO_NAME,
+            "approved_by": approved[-1].approver,
+            "approved_at": approved[-1].decided_at.isoformat(),
+            "duration_seconds": ctx.request.duration_seconds,
+        },
+    )
+    return StageOutcome(
+        result=StageResult(
+            stage=stage,
+            status=StageStatus.COMPLETED,
+            artifacts=[DELIVERY_NAME],
+            metrics={"approvals": len(load_approvals(ctx.output))},
+        ),
+        artifacts=[DELIVERY_NAME],
+    )
+
+
+_RUNNERS = {
+    StageName.SCRIPT: _stage_script,
+    StageName.DIRECTION: _stage_direction,
+    StageName.VOICE: _stage_voice,
+    StageName.GENERATION: _stage_generation,
+    StageName.EDIT: _stage_edit,
+    StageName.QUALITY: _stage_quality,
+    StageName.APPROVAL: _stage_approval,
+    StageName.DELIVERY: _stage_delivery,
+}
+
+
+def _echo(request: PipelineRequest) -> dict[str, Any]:
+    return {
+        "account": request.account.value,
+        "run_id": request.run_id,
+        "brief": request.brief,
+        "duration_seconds": request.duration_seconds,
+        "offline": request.offline,
+    }
+
+
+def _check_request_echo(request: PipelineRequest, output: pathlib.Path) -> None:
+    path = output / REQUEST_NAME
+    echo = _echo(request)
+    if not path.is_file():
+        _write_json(path, echo)
+        return
+    recorded = _read_json(path)
+    differing = [key for key, value in echo.items() if recorded.get(key) != value]
+    if differing:
+        raise PipelineError(
+            f"{REQUEST_NAME} was built with different {', '.join(differing)}; "
+            "use --no-resume or a new --run-id"
+        )
+
+
+def _build_approvals(request: PipelineRequest) -> ApprovalChannel:
+    if not request.offline:
+        return TelegramApprovalChannel()
+    if request.approval == ApprovalDecision.REJECTED.value:
+        if len(request.rejection_reason.split()) < 3:
+            raise PipelineError("rejection_reason needs at least three words for the audit log")
+        return StubApprovalChannel([(ApprovalDecision.REJECTED.value, request.rejection_reason)])
+    return StubApprovalChannel([(ApprovalDecision.APPROVED.value, None)])
+
+
+def run_pipeline(
+    request: PipelineRequest,
+    *,
+    script_client: Any = None,
+    voice: VoiceSynthesizer | None = None,
+    shots: ShotProvider | None = None,
+    approvals: ApprovalChannel | None = None,
+    approval_timeout: float = 900.0,
+) -> dict[str, Any]:
+    """Run every stage; offline by default, resumable from the manifest."""
+    output = request.output_dir
+    output.mkdir(parents=True, exist_ok=True)
+    _check_request_echo(request, output)
+
+    if script_client is None:
+        script_client = StubScriptClient(account=request.account) if request.offline else OllamaClient()
+    if voice is None:
+        voice = VoiceSynthesizer(offline=request.offline, allow_fallback=request.allow_fallback)
+    if shots is None:
+        shots = (
+            StubShotProvider(preset=request.preset) if request.offline else ReactorProvider()
+        )
+    if approvals is None:
+        approvals = _build_approvals(request)
+
+    ctx = PipelineContext(
+        request=request,
+        script_client=script_client,
+        voice=voice,
+        shots=shots,
+        approvals=approvals,
+        approval_timeout=approval_timeout,
+    )
+
+    manifest_path = output / MANIFEST_NAME
+    manifest = load_manifest(manifest_path) if request.resume else None
+    resumed = manifest is not None
+    if manifest is not None:
+        if manifest.account is not request.account:
+            raise PipelineError(
+                f"{manifest_path} belongs to {manifest.account.value}, not {request.account.value}"
+            )
+        if manifest.run_id != request.run_id:
+            raise PipelineError(
+                f"{manifest_path} belongs to run {manifest.run_id!r}, not {request.run_id!r}"
+            )
+    else:
+        manifest = RunManifest(
+            run_id=request.run_id,
+            account=request.account,
+            created_at=now(),
+            provenance=build_provenance(),
+            resumable=True,
+            resume_from=STAGES[0],
+        )
+        write_manifest(manifest_path, manifest)
+
+    def bind(stage: StageName) -> StageRunner:
+        def runner(_output: pathlib.Path) -> StageOutcome:
+            return _RUNNERS[stage](ctx)
+
+        return runner
+
+    outcome = run_stages(
+        manifest=manifest,
+        manifest_path=manifest_path,
+        output=output,
+        stages=STAGES,
+        runners={stage: bind(stage) for stage in STAGES},
+    )
+    summary: dict[str, Any] = {
+        "ok": outcome["ok"],
+        "run_id": manifest.run_id,
+        "account": request.account.value,
+        "output_dir": str(output),
+        "video": str(output / VIDEO_NAME),
+        "offline": request.offline,
+        "resumed": resumed,
+        "skipped_stages": outcome["skipped_stages"],
+        "waiting_approval": outcome["waiting_approval"],
+        "stages": {
+            stage.value: (
+                manifest.stages[stage].status.value if stage in manifest.stages else "pending"
+            )
+            for stage in STAGES
+        },
+        "manifest": str(manifest_path),
+    }
+    if not outcome["ok"]:
+        summary["failed_stage"] = outcome["failed_stage"]
+        summary["error"] = outcome["error"]
+    return summary

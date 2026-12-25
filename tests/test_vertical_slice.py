@@ -118,7 +118,7 @@ def test_cli_exits_1_when_the_gate_fails(
     make_video(run_dir / "final.mp4", color="0x000000", seconds=5.0)
     manifest = _manifest(run_dir)
     manifest["stages"].pop("09_quality")
-    manifest["stages"].pop("10_delivery")
+    manifest["stages"].pop("11_delivery")
     manifest["resumable"] = True
     manifest["resume_from"] = "09_quality"
     (run_dir / MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")

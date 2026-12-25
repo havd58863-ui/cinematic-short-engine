@@ -1,28 +1,23 @@
-"""First vertical slice: direction -> audio -> MP4 -> gates, with a resumable manifest.
+"""Synthetic vertical slice: direction -> audio -> MP4 -> gates, resumable.
 
 The slice is deliberately synthetic: colour blocks from an EDL, burned subtitle
-cues and a generated tone. It exists to prove the path end to end before any
-model or provider is attached, and every stage writes its result into a
-RunManifest so a re-run continues instead of repeating finished work.
+cues and a generated tone, with no provider calls and no network. It stays as
+the fastest end-to-end proof now that `engine.orchestrator` runs the real chain
+(write, shoot, speak, cut, gate, approve, deliver) on the same stage machinery.
 """
 
 from __future__ import annotations
 
 import pathlib
-import socket
-import subprocess
-from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import Field
 
-from engine.config import load_models_config, load_quality_gates_config, load_voices_config
 from engine.contracts import (
     EDL,
     AccountId,
     ElementDecision,
     ElementKind,
-    Provenance,
     RunManifest,
     StageName,
     StageResult,
@@ -34,8 +29,17 @@ from engine.contracts import (
 )
 from engine.edit.render import RenderResult, render_edl, require_binary, run_media_command
 from engine.qa.gates import QualityReport, run_quality_gates
+from engine.stages import (
+    MANIFEST_NAME,
+    StageOutcome,
+    StageRunner,
+    build_provenance,
+    load_manifest,
+    now,
+    run_stages,
+    write_manifest,
+)
 
-MANIFEST_NAME = "run_manifest.json"
 VIDEO_NAME = "final.mp4"
 AUDIO_NAME = "voice.wav"
 QUALITY_NAME = "quality.json"
@@ -74,46 +78,6 @@ class SliceRequest(StrictModel):
     silent: bool = False
     resume: bool = True
     preset: str = Field(default="veryfast", min_length=1, max_length=20)
-
-
-class StageOutcome(StrictModel):
-    result: StageResult
-    artifacts: list[str] = Field(default_factory=list)
-
-
-def _now() -> datetime:
-    return datetime.now(UTC)
-
-
-def _code_version() -> str:
-    try:
-        completed = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except FileNotFoundError:
-        return "unknown"
-    return completed.stdout.strip() or "unknown"
-
-
-def _provenance() -> Provenance:
-    models = load_models_config()
-    voices = load_voices_config()
-    quality = load_quality_gates_config()
-    return Provenance(
-        code_version=_code_version(),
-        config_versions={
-            "models": models["schema_version"],
-            "voices": voices["schema_version"],
-            "quality_gates": quality["schema_version"],
-        },
-        models={"writer": models["selected"]["writer"]},
-        seed=0,
-        started_at=_now(),
-        host=socket.gethostname(),
-    )
 
 
 def demo_direction(request: SliceRequest) -> tuple[EDL, Storyboard, list[SubtitleCue]]:
@@ -313,17 +277,6 @@ _RUNNERS = {
 }
 
 
-def _write_manifest(path: pathlib.Path, manifest: RunManifest) -> None:
-    validated = RunManifest.model_validate(manifest.model_dump())
-    path.write_text(validated.model_dump_json(indent=2) + "\n", encoding="utf-8")
-
-
-def _load_manifest(path: pathlib.Path) -> RunManifest | None:
-    if not path.is_file():
-        return None
-    return RunManifest.model_validate_json(path.read_text(encoding="utf-8"))
-
-
 def _check_request_matches_manifest(manifest: RunManifest, request: SliceRequest) -> None:
     voice = manifest.stages.get(StageName.VOICE)
     if voice is None or voice.status is not StageStatus.COMPLETED:
@@ -344,19 +297,12 @@ def _check_request_matches_manifest(manifest: RunManifest, request: SliceRequest
         )
 
 
-def _stage_is_done(manifest: RunManifest, stage: StageName, output: pathlib.Path) -> bool:
-    result = manifest.stages.get(stage)
-    if result is None or result.status is not StageStatus.COMPLETED:
-        return False
-    return all((output / artifact).is_file() for artifact in result.artifacts)
-
-
 def run_slice(request: SliceRequest) -> dict[str, Any]:
     output = request.output_dir
     output.mkdir(parents=True, exist_ok=True)
     manifest_path = output / MANIFEST_NAME
 
-    manifest = _load_manifest(manifest_path) if request.resume else None
+    manifest = load_manifest(manifest_path) if request.resume else None
     resumed = manifest is not None
     if manifest is not None:
         if manifest.account is not request.account:
@@ -372,45 +318,43 @@ def run_slice(request: SliceRequest) -> dict[str, Any]:
         manifest = RunManifest(
             run_id=request.run_id,
             account=request.account,
-            created_at=_now(),
-            provenance=_provenance(),
+            created_at=now(),
+            provenance=build_provenance(),
             resumable=True,
             resume_from=STAGES[0],
         )
-        _write_manifest(manifest_path, manifest)
+        write_manifest(manifest_path, manifest)
 
-    skipped: list[str] = []
-    for index, stage in enumerate(STAGES):
-        if _stage_is_done(manifest, stage, output):
-            skipped.append(stage.value)
-            continue
-        outcome = _RUNNERS[stage](request, output)
-        for later in STAGES[index + 1:]:
-            manifest.stages.pop(later, None)
-        manifest.stages[stage] = outcome.result
-        next_stage = STAGES[index + 1] if index + 1 < len(STAGES) else None
-        manifest.resumable = next_stage is not None
-        manifest.resume_from = next_stage
-        _write_manifest(manifest_path, manifest)
-        if outcome.result.status is StageStatus.FAILED:
-            return {
-                "ok": False,
-                "run_id": manifest.run_id,
-                "output_dir": str(output),
-                "failed_stage": stage.value,
-                "error": outcome.result.error,
-                "skipped_stages": skipped,
-                "manifest": str(manifest_path),
-            }
+    def bind(stage: StageName) -> StageRunner:
+        def runner(stage_output: pathlib.Path) -> StageOutcome:
+            return _RUNNERS[stage](request, stage_output)
 
-    return {
-        "ok": True,
+        return runner
+
+    outcome = run_stages(
+        manifest=manifest,
+        manifest_path=manifest_path,
+        output=output,
+        stages=STAGES,
+        runners={stage: bind(stage) for stage in STAGES},
+    )
+    summary: dict[str, Any] = {
+        "ok": outcome["ok"],
         "run_id": manifest.run_id,
         "output_dir": str(output),
         "video": str(output / VIDEO_NAME),
         "duration_seconds": request.duration_seconds,
         "resumed": resumed,
-        "skipped_stages": skipped,
-        "stages": {stage.value: manifest.stages[stage].status.value for stage in STAGES},
+        "skipped_stages": outcome["skipped_stages"],
+        "stages": {
+            stage.value: (
+                manifest.stages[stage].status.value if stage in manifest.stages else "pending"
+            )
+            for stage in STAGES
+        },
         "manifest": str(manifest_path),
     }
+    if not outcome["ok"]:
+        summary["failed_stage"] = outcome["failed_stage"]
+        summary["error"] = outcome["error"]
+    return summary
