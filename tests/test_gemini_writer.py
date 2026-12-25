@@ -270,3 +270,73 @@ def test_a_missing_key_fails_the_stage_with_a_clear_message(
     assert result["ok"] is False
     assert "GEMINI_API_KEY" in result["error"]
     assert "no request was sent" in result["error"]
+
+
+def test_the_request_asks_for_minimal_thinking(stub_transport) -> None:
+    stub = stub_transport([_reply()])
+
+    _client(stub).generate_json("write the script")
+
+    config = stub.calls[0]["payload"]["generationConfig"]
+    assert config["thinkingConfig"] == {"thinkingLevel": "minimal"}
+    assert "thinkingBudget" not in config
+    assert "includeThoughts" not in config
+
+
+def test_a_thought_part_is_skipped_and_the_answer_after_it_is_read(stub_transport) -> None:
+    thinking = "* Account: psychology\n* Brief: why certainty is a trap"
+    reply = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"text": thinking, "thought": True},
+                        {"text": json.dumps(_script())},
+                    ]
+                }
+            }
+        ]
+    }
+
+    result = _client(stub_transport([reply])).generate_json("write the script")
+
+    assert result.payload == _script()
+    assert thinking not in json.dumps(result.payload)
+
+
+def test_a_markdown_fence_around_the_json_is_removed(stub_transport) -> None:
+    fenced = _reply(text="```json\n" + json.dumps(_script()) + "\n```")
+
+    result = _client(stub_transport([fenced])).generate_json("write the script")
+
+    assert result.payload == _script()
+
+
+def test_a_fence_without_a_language_tag_is_removed(stub_transport) -> None:
+    fenced = _reply(text="```\n" + json.dumps(_script()) + "\n```")
+
+    assert _client(stub_transport([fenced])).generate_json("write").payload == _script()
+
+
+def test_a_fenced_answer_behind_a_thought_part_is_read(stub_transport) -> None:
+    reply = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"text": "planning the beats", "thought": True},
+                        {"text": "```json\n" + json.dumps(_script()) + "\n```"},
+                    ]
+                }
+            }
+        ]
+    }
+
+    assert _client(stub_transport([reply])).generate_json("write").payload == _script()
+
+
+def test_a_thought_only_reply_is_refused(stub_transport) -> None:
+    reply = {"candidates": [{"content": {"parts": [{"text": "still thinking", "thought": True}]}}]}
+
+    with pytest.raises(GeminiWriterError, match="no text"):
+        _client(stub_transport([reply])).generate_json("write")

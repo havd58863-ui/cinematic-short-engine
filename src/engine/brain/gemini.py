@@ -8,12 +8,17 @@ bad key against a second model only spends quota for the same refusal.
 The free tier allows roughly 16K tokens per minute, so successive calls are
 spaced out; a repair attempt otherwise trips the same ceiling twice and turns a
 fixable draft into a failed run.
+
+Gemma 4 thinks by default and streams that thinking back as a `thought` part
+ahead of the answer, so the request asks for minimal thinking and the parser
+ignores any thought part that still arrives.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -99,6 +104,9 @@ class GeminiClient:
                     "temperature": TEMPERATURE,
                     "candidateCount": 1,
                     "responseMimeType": "application/json",
+                    # Gemma 4 rejects thinkingBudget with a 400 and ignores
+                    # includeThoughts, so the level is the only knob that works.
+                    "thinkingConfig": {"thinkingLevel": "minimal"},
                 },
             }
             self._last_call_at = self._clock()
@@ -138,18 +146,34 @@ class GeminiClient:
             self._sleep(remaining)
 
 
-def _first_text(response: Mapping[str, Any]) -> str:
+def _answer_text(response: Mapping[str, Any]) -> str:
+    """Every text part that is the answer, never the model's own thinking."""
+    texts = []
     for candidate in response.get("candidates") or []:
         content = candidate.get("content") if isinstance(candidate, Mapping) else None
         for part in (content or {}).get("parts") or []:
-            text = part.get("text") if isinstance(part, Mapping) else None
+            if not isinstance(part, Mapping) or part.get("thought") is True:
+                continue
+            text = part.get("text")
             if isinstance(text, str) and text.strip():
-                return text
-    raise GeminiWriterError("the Gemini API returned no text for a JSON-format request")
+                texts.append(text)
+    if not texts:
+        raise GeminiWriterError("the Gemini API returned no text for a JSON-format request")
+    return "".join(texts)
+
+
+_FENCE = re.compile(r"^```[A-Za-z0-9_-]*\n?(?P<body>.*?)\n?```$", re.DOTALL)
+
+
+def _unfenced(text: str) -> str:
+    """Drop a Markdown fence; a model asked for JSON still wraps it now and then."""
+    stripped = text.strip()
+    match = _FENCE.match(stripped)
+    return match.group("body").strip() if match else stripped
 
 
 def _json_object(response: Mapping[str, Any], model: str) -> dict[str, Any]:
-    text = _first_text(response)
+    text = _unfenced(_answer_text(response))
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError as exc:
