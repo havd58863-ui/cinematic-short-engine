@@ -217,7 +217,7 @@ class StubTransport:
         self,
         method: str,
         url: str,
-        payload: Mapping[str, Any] | None = None,
+        payload: Mapping[str, Any] | bytes | None = None,
         *,
         timeout: float,
         headers: Mapping[str, str] | None = None,

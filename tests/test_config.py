@@ -242,7 +242,13 @@ def test_references_config_loads_the_live_models() -> None:
         "@cf/black-forest-labs/flux-2-klein-9b",
         "@cf/black-forest-labs/flux-1-schnell",
     }
-    assert config["cloudflare"]["models"]["@cf/black-forest-labs/flux-1-schnell"]["steps"] == 4
+    schnell = config["cloudflare"]["models"]["@cf/black-forest-labs/flux-1-schnell"]
+    assert schnell["steps"] == 4
+    assert schnell["transport"] == "json"
+    klein = config["cloudflare"]["models"]["@cf/black-forest-labs/flux-2-klein-4b"]
+    assert klein["transport"] == "multipart"
+    assert klein["steps"] is None
+    assert (klein["width"], klein["height"]) == (1024, 1024)
 
 
 def _edit_references(config_copy: pathlib.Path, mutate) -> pathlib.Path:
@@ -274,4 +280,28 @@ def test_references_refuses_steps_outside_the_documented_range(config_copy: path
         document["cloudflare"]["models"]["@cf/black-forest-labs/flux-1-schnell"]["steps"] = 12
 
     with pytest.raises(ConfigError, match="within 1..8"):
+        load_references_config(_edit_references(config_copy, mutate))
+
+
+def test_references_refuses_an_unknown_transport(config_copy: pathlib.Path) -> None:
+    def mutate(document: dict) -> None:
+        document["cloudflare"]["models"]["@cf/black-forest-labs/flux-1-schnell"]["transport"] = "grpc"
+
+    with pytest.raises(ConfigError, match="transport must be one of"):
+        load_references_config(_edit_references(config_copy, mutate))
+
+
+def test_references_refuses_steps_on_a_multipart_model(config_copy: pathlib.Path) -> None:
+    def mutate(document: dict) -> None:
+        document["cloudflare"]["models"]["@cf/black-forest-labs/flux-2-klein-4b"]["steps"] = 4
+
+    with pytest.raises(ConfigError, match="fix steps at 4"):
+        load_references_config(_edit_references(config_copy, mutate))
+
+
+def test_references_refuses_a_dimension_outside_the_range(config_copy: pathlib.Path) -> None:
+    def mutate(document: dict) -> None:
+        document["cloudflare"]["models"]["@cf/black-forest-labs/flux-2-klein-9b"]["width"] = 0
+
+    with pytest.raises(ConfigError, match="width must be an integer within 1..4096"):
         load_references_config(_edit_references(config_copy, mutate))

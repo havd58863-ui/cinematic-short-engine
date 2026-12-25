@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import tempfile
+import uuid
 from collections.abc import Mapping
 from typing import Any, Protocol
 
@@ -203,16 +204,36 @@ def _write_reference_png(image: bytes, output: pathlib.Path) -> None:
         temp.unlink(missing_ok=True)
 
 
+def _multipart_body(fields: Mapping[str, str], *, boundary: str) -> bytes:
+    parts: list[bytes] = []
+    for name, value in fields.items():
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"'
+            f"\r\n\r\n{value}\r\n".encode()
+        )
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts)
+
+
 class CloudflareReferenceProvider:
     """Live reference images from Cloudflare Workers AI (`POST /ai/run/{model}`).
 
-    Contract pinned from developers.cloudflare.com (2026-12-25):
-    `POST https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}`
-    with `Authorization: Bearer <token>` and `{"prompt": ...}` (plus `steps` where
-    the model documents it). The reply wraps the image as base64 in `result.image`;
-    raw image bytes are accepted too. Keys come from the environment only, and the
-    image is fitted to 1080x1920 and stored as PNG so a reference matches the
-    master's aspect ratio whatever the model's native size is.
+    Contract pinned from developers.cloudflare.com and the published model input
+    schemas (2026-12-25): `POST .../accounts/{account_id}/ai/run/{model}` with
+    `Authorization: Bearer <token>`, and the body depends on the model:
+
+    * `flux-2-klein-4b` / `flux-2-klein-9b` publish
+      `{"type": "object", "required": ["multipart"], "properties": {"multipart":
+      {"type": "object"}}}` — they reject JSON and demand a multipart/form-data
+      body even for a prompt alone, and their `steps` is fixed at 4.
+    * `flux-1-schnell` publishes `{"required": ["prompt"], "properties": {"prompt":
+      {"type": "string", "maxLength": 2048}, "steps": {"type": "integer",
+      "maximum": 8}}}` — plain application/json.
+
+    The reply wraps the image as base64 in `result.image`; raw image bytes are
+    accepted too. Keys come from the environment only, and the image is fitted to
+    1080x1920 and stored as PNG so a reference matches the master's aspect ratio
+    whatever the model's native size is.
     """
 
     name = "cloudflare"
@@ -268,17 +289,25 @@ class CloudflareReferenceProvider:
     def create(self, request: ReferenceRequest) -> ReferenceImage:
         account, token = self.credentials()
         url = f"{self._config['base_url']}/accounts/{account}/ai/run/{self._model}"
-        payload: dict[str, Any] = {"prompt": request.prompt}
-        steps = self._config["models"][self._model]["steps"]
-        if steps:
-            payload["steps"] = steps
+        headers = {"Authorization": f"Bearer {token}"}
+        model_config = self._config["models"][self._model]
+        payload: dict[str, Any] | bytes
+        if model_config["transport"] == "multipart":
+            boundary = uuid.uuid4().hex
+            fields = {"prompt": request.prompt}
+            for dimension in ("width", "height"):
+                if model_config[dimension] is not None:
+                    fields[dimension] = str(model_config[dimension])
+            payload = _multipart_body(fields, boundary=boundary)
+            headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+        else:
+            payload = {"prompt": request.prompt}
+            if model_config["steps"]:
+                payload["steps"] = model_config["steps"]
+
         try:
             raw = self._transport.request_bytes(
-                "POST",
-                url,
-                payload,
-                timeout=self._timeout,
-                headers={"Authorization": f"Bearer {token}"},
+                "POST", url, payload, timeout=self._timeout, headers=headers
             )
         except TransportError as exc:
             if exc.status == 429:

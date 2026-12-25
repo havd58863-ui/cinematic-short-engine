@@ -53,6 +53,18 @@ def _provider(stub_transport, *, environ=None, model=None) -> CloudflareReferenc
     return CloudflareReferenceProvider(transport=stub_transport, environ=env, model=model)
 
 
+def _multipart_fields(body: bytes, content_type: str) -> dict[str, str]:
+    boundary = content_type.split("boundary=", 1)[1]
+    fields: dict[str, str] = {}
+    for part in body.split(b"--" + boundary.encode()):
+        if b"Content-Disposition" not in part:
+            continue
+        head, _, value = part.partition(b"\r\n\r\n")
+        name = head.split(b'name="', 1)[1].split(b'"', 1)[0].decode()
+        fields[name] = value.rstrip(b"\r\n").decode()
+    return fields
+
+
 def _base64_image(tmp_path: pathlib.Path) -> dict:
     return {"result": {"image": base64.b64encode(_png(tmp_path)).decode("ascii")}, "success": True}
 
@@ -68,7 +80,11 @@ def test_the_default_model_is_the_klein_4b() -> None:
         SCHNELL,
     }
     assert provider.config["models"][SCHNELL]["steps"] == 4
+    assert provider.config["models"][SCHNELL]["transport"] == "json"
+    assert provider.config["models"][MODEL]["transport"] == "multipart"
     assert provider.config["models"][MODEL]["steps"] is None
+    assert provider.config["models"][MODEL]["width"] == 1024
+    assert provider.config["models"][MODEL]["height"] == 1024
     assert load_references_config()["cloudflare"]["account_env"] == "CLOUDFLARE_ACCOUNT_ID"
 
 
@@ -101,7 +117,12 @@ def test_the_request_pins_the_account_model_and_prompt(stub_transport, tmp_path:
     assert call["method"] == "POST"
     assert call["url"] == f"{API}/accounts/acct-123/ai/run/{MODEL}"
     assert call["headers"]["Authorization"] == "Bearer cf-token"
-    assert call["payload"] == {"prompt": PROMPT}
+
+    content_type = call["headers"]["Content-Type"]
+    assert content_type.startswith("multipart/form-data; boundary=")
+    assert isinstance(call["payload"], bytes)
+    fields = _multipart_fields(call["payload"], content_type)
+    assert fields == {"prompt": PROMPT, "width": "1024", "height": "1024"}
 
     assert image.provider == "cloudflare"
     assert (image.width, image.height) == (1080, 1920)
@@ -117,8 +138,32 @@ def test_schnell_sends_steps_and_accepts_a_data_uri(stub_transport, tmp_path: pa
 
     image = provider.create(_request(tmp_path))
 
-    assert stub.calls[0]["payload"] == {"prompt": PROMPT, "steps": 4}
+    call = stub.calls[0]
+    assert call["payload"] == {"prompt": PROMPT, "steps": 4}
+    assert "Content-Type" not in call["headers"]
     assert pathlib.Path(image.path).is_file()
+
+
+def test_klein_never_sends_steps_in_the_multipart_body(stub_transport, tmp_path: pathlib.Path) -> None:
+    stub = stub_transport([_base64_image(tmp_path)])
+    provider = _provider(stub)
+
+    provider.create(_request(tmp_path))
+
+    call = stub.calls[0]
+    fields = _multipart_fields(call["payload"], call["headers"]["Content-Type"])
+    assert "steps" not in fields
+
+
+def test_the_multipart_body_closes_with_the_boundary(stub_transport, tmp_path: pathlib.Path) -> None:
+    stub = stub_transport([_base64_image(tmp_path)])
+    provider = _provider(stub)
+
+    provider.create(_request(tmp_path))
+
+    call = stub.calls[0]
+    boundary = call["headers"]["Content-Type"].split("boundary=", 1)[1]
+    assert call["payload"].endswith(f"--{boundary}--\r\n".encode())
 
 
 def test_raw_image_bytes_are_accepted(stub_transport, tmp_path: pathlib.Path) -> None:
@@ -176,6 +221,20 @@ def test_other_transport_failures_are_wrapped(stub_transport, tmp_path: pathlib.
 def test_a_reply_that_is_neither_image_nor_json_is_refused() -> None:
     with pytest.raises(ReferenceError, match="neither an image nor JSON"):
         decode_image_response(b"<html>gateway error</html>", model=MODEL)
+
+
+def test_a_klein_request_without_dimensions_sends_the_prompt_only(
+    stub_transport, tmp_path: pathlib.Path, monkeypatch
+) -> None:
+    provider = _provider(stub_transport([_base64_image(tmp_path)]))
+    monkeypatch.setitem(provider._config["models"][MODEL], "width", None)
+    monkeypatch.setitem(provider._config["models"][MODEL], "height", None)
+
+    provider.create(_request(tmp_path))
+
+    call = provider._transport.calls[0]
+    fields = _multipart_fields(call["payload"], call["headers"]["Content-Type"])
+    assert fields == {"prompt": PROMPT}
 
 
 def test_a_model_outside_the_config_is_refused(stub_transport) -> None:

@@ -598,6 +598,7 @@ def load_reactor_config(config_dir: str | pathlib.Path | None = None) -> dict[st
 
 
 CLOUDFLARE_MODEL_PREFIX = "@cf/"
+CLOUDFLARE_TRANSPORTS = ("json", "multipart")
 
 
 def load_references_config(config_dir: str | pathlib.Path | None = None) -> dict[str, Any]:
@@ -625,12 +626,30 @@ def load_references_config(config_dir: str | pathlib.Path | None = None) -> dict
         if not isinstance(slug, str) or not slug.startswith(CLOUDFLARE_MODEL_PREFIX):
             raise ConfigError(f"{label}: a Cloudflare model id must start with {CLOUDFLARE_MODEL_PREFIX}")
         entry = _mapping(raw or {}, label)
+        transport = entry.get("transport", "json")
+        if transport not in CLOUDFLARE_TRANSPORTS:
+            raise ConfigError(
+                f"{label}.transport must be one of {', '.join(CLOUDFLARE_TRANSPORTS)}"
+            )
         steps = entry.get("steps")
         if steps is not None and (
             isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= 8
         ):
             raise ConfigError(f"{label}.steps must be an integer within 1..8, or null")
-        models[slug] = {"steps": steps}
+        if transport == "multipart" and steps is not None:
+            raise ConfigError(
+                f"{label}.steps must stay null: the FLUX.2 klein models fix steps at 4 "
+                "and do not accept it in the multipart body"
+            )
+        dimensions: dict[str, int | None] = {}
+        for field in ("width", "height"):
+            value = entry.get(field)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 4096
+            ):
+                raise ConfigError(f"{label}.{field} must be an integer within 1..4096, or null")
+            dimensions[field] = value
+        models[slug] = {"transport": transport, "steps": steps, **dimensions}
 
     default_model = _text(cloudflare.get("default_model"), "references.yaml#cloudflare.default_model")
     if default_model not in models:

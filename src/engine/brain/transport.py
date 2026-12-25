@@ -45,7 +45,7 @@ class Transport(Protocol):
         self,
         method: str,
         url: str,
-        payload: Mapping[str, Any] | None = None,
+        payload: Mapping[str, Any] | bytes | None = None,
         *,
         timeout: float,
         headers: Mapping[str, str] | None = None,
@@ -99,12 +99,16 @@ class UrllibTransport:
         self,
         method: str,
         url: str,
-        payload: Mapping[str, Any] | None = None,
+        payload: Mapping[str, Any] | bytes | None = None,
         *,
         timeout: float,
         headers: Mapping[str, str] | None = None,
     ) -> bytes:
-        body = None if payload is None else json.dumps(payload).encode("utf-8")
+        """Bytes pass through untouched, which is how a multipart body is sent."""
+        if payload is None or isinstance(payload, bytes):
+            body = payload
+        else:
+            body = json.dumps(payload).encode("utf-8")
         request = urllib.request.Request(
             url,
             data=body,
