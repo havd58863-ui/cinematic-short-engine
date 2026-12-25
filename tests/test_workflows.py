@@ -1,6 +1,8 @@
 """The manual run workflow must stay manual, per-account serialized and secret-tight."""
 
 import pathlib
+import re
+import subprocess
 
 import pytest
 import yaml
@@ -14,6 +16,8 @@ LIVE_SECRETS = (
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_CHAT_ID",
 )
+ACCOUNTS = ("account_01_psychology", "account_02_storytelling")
+RUN_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 
 @pytest.fixture(scope="module")
@@ -24,6 +28,33 @@ def workflow() -> dict:
 def _triggers(workflow: dict) -> dict:
     # PyYAML reads the bare `on:` key as boolean True.
     return workflow[True] if True in workflow else workflow["on"]
+
+
+def _step(workflow: dict, name: str) -> dict:
+    steps = workflow["jobs"]["run"]["steps"]
+    return next(step for step in steps if step.get("name") == name)
+
+
+def _resolve(workflow: dict, tmp_path: pathlib.Path, **inputs: str) -> subprocess.CompletedProcess:
+    """Run the real "Resolve and check the inputs" shell with stubbed workflow inputs."""
+    env = {
+        "PATH": "/usr/bin:/bin:/usr/local/bin",
+        "GITHUB_ENV": str(tmp_path / "github_env"),
+        "GITHUB_RUN_NUMBER": inputs.pop("run_number", "7"),
+        **{f"INPUT_{key.upper()}": value for key, value in inputs.items()},
+    }
+    (tmp_path / "github_env").write_text("", encoding="utf-8")
+    return subprocess.run(
+        ["bash", "-c", _step(workflow, "Resolve and check the inputs")["run"]],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _resolved(path: pathlib.Path) -> dict[str, str]:
+    pairs = (line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines() if line)
+    return dict(pairs)
 
 
 def test_the_only_trigger_is_a_manual_dispatch(workflow: dict) -> None:
@@ -62,10 +93,71 @@ def test_the_job_has_read_only_permissions(workflow: dict) -> None:
     assert workflow["permissions"] == {"contents": "read"}
 
 
+@pytest.mark.parametrize("account", ACCOUNTS)
+def test_the_default_run_id_passes_the_check_for_every_account(
+    workflow: dict, tmp_path: pathlib.Path, account: str
+) -> None:
+    result = _resolve(
+        workflow, tmp_path, account=account, mode="offline", duration="6", run_id=""
+    )
+
+    assert result.returncode == 0, result.stderr
+    slug = account.replace("_", "-")
+    resolved = _resolved(tmp_path / "github_env")
+    assert resolved["RUN_ID"] == f"gh-{slug}-offline-7"
+    assert RUN_ID_PATTERN.match(resolved["RUN_ID"])
+    assert "_" not in resolved["RUN_ID"]
+    assert resolved["RUN_DIR"] == f"runs/{resolved['RUN_ID']}"
+
+
+@pytest.mark.parametrize("account", ACCOUNTS)
+def test_the_default_live_run_id_also_keeps_the_slug_clean(
+    workflow: dict, tmp_path: pathlib.Path, account: str
+) -> None:
+    result = _resolve(workflow, tmp_path, account=account, mode="live", duration="8", run_id="")
+
+    assert result.returncode == 0, result.stderr
+    assert _resolved(tmp_path / "github_env")["RUN_ID"] == (
+        f"gh-{account.replace('_', '-')}-live-7"
+    )
+
+
+def test_a_given_run_id_is_kept_as_is(workflow: dict, tmp_path: pathlib.Path) -> None:
+    result = _resolve(
+        workflow, tmp_path, account=ACCOUNTS[0], mode="offline", duration="5", run_id="my-run-01"
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert _resolved(tmp_path / "github_env")["RUN_ID"] == "my-run-01"
+
+
+@pytest.mark.parametrize("run_id", ["bad_run", "Bad-Run", "with space", "../escape", "-", "abc"])
+def test_an_invalid_run_id_is_refused(
+    workflow: dict, tmp_path: pathlib.Path, run_id: str
+) -> None:
+    result = _resolve(
+        workflow, tmp_path, account=ACCOUNTS[0], mode="offline", duration="6", run_id=run_id
+    )
+
+    assert result.returncode == 1
+    assert "::error::run_id must" in result.stdout + result.stderr
+    assert (tmp_path / "github_env").read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.parametrize("duration", ["4", "9", "", "six", "6.5"])
+def test_a_duration_outside_five_to_eight_is_refused(
+    workflow: dict, tmp_path: pathlib.Path, duration: str
+) -> None:
+    result = _resolve(
+        workflow, tmp_path, account=ACCOUNTS[0], mode="offline", duration=duration, run_id=""
+    )
+
+    assert result.returncode == 1
+    assert "duration must be 5, 6, 7 or 8 seconds" in result.stdout + result.stderr
+
+
 def test_the_offline_run_gets_no_network_and_no_secrets(workflow: dict) -> None:
-    steps = workflow["jobs"]["run"]["steps"]
-    run_step = next(step for step in steps if step.get("name") == "Run the pipeline in the core image")
-    script = run_step["run"]
+    script = _step(workflow, "Run the pipeline in the core image")["run"]
 
     assert "--network none" in script
     assert "isolation=(--env-file" in script
@@ -112,13 +204,24 @@ def test_a_live_run_refuses_an_unlocked_voice_before_spending(workflow: dict) ->
 
 
 def test_the_run_outputs_are_uploaded_even_after_a_failure(workflow: dict) -> None:
-    steps = workflow["jobs"]["run"]["steps"]
-    upload = next(step for step in steps if step.get("name") == "Upload the run outputs")
+    upload = _step(workflow, "Upload the run outputs")
 
     assert upload["if"] == "always()"
     assert upload["uses"].startswith("actions/upload-artifact@")
     for name in ("run_manifest.json", "events.jsonl", "status.json", "quality.json"):
         assert name in upload["with"]["path"]
+
+
+def test_the_artifact_paths_never_collapse_to_the_filesystem_root(workflow: dict) -> None:
+    upload = _step(workflow, "Upload the run outputs")
+    paths = [line.strip() for line in upload["with"]["path"].splitlines() if line.strip()]
+
+    assert all(not path.startswith("/") for path in paths)
+    run_files = [path for path in paths if not path.startswith("${{ runner.temp }}")]
+    assert len(run_files) == 4
+    for path in run_files:
+        assert path.startswith("${{ env.RUN_DIR || 'runs/manual-run' }}/")
+    assert upload["with"]["name"] == "run-${{ env.RUN_ID || 'manual-run' }}"
 
 
 def test_the_job_fails_only_at_the_end_so_artifacts_survive(workflow: dict) -> None:
