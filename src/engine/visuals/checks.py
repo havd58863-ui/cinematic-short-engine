@@ -106,8 +106,10 @@ def check_shot(
         )
 
     issues: list[str] = []
-    if (probe.width, probe.height) != (min_width, min_height):
-        issues.append(f"resolution {probe.width}x{probe.height} is not {min_width}x{min_height}")
+    if probe.width < min_width or probe.height < min_height:
+        issues.append(
+            f"resolution {probe.width}x{probe.height} is below {min_width}x{min_height}"
+        )
     if probe.duration_seconds <= 0:
         issues.append("duration is zero")
 

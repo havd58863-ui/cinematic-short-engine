@@ -10,8 +10,9 @@ from engine.cli import main
 from engine.contracts import AccountId, ApprovalDecision
 from engine.edit.render import run_media_command
 from engine.orchestrator import STAGES, PipelineError, PipelineRequest, run_pipeline
+from engine.qa.gates import probe_media
 from engine.visuals.checks import check_shot
-from engine.visuals.shots import ShotResult
+from engine.visuals.shots import ShotResult, StubShotProvider
 
 ARTIFACTS = (
     "script.json",
@@ -231,3 +232,67 @@ def test_cli_exits_1_on_a_rejection(tmp_path: pathlib.Path, capsys) -> None:
     assert exit_code == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["failed_stage"] == "10_approval"
+
+
+def test_references_are_drawn_before_the_shots(tmp_path: pathlib.Path) -> None:
+    result = run_pipeline(_request(tmp_path))
+
+    assert result["ok"] is True, result.get("error")
+    run_dir = tmp_path / "run"
+    references = json.loads((run_dir / "references.json").read_text(encoding="utf-8"))
+    assert [entry["role"] for entry in references] == ["character", "scene", "scene", "scene"]
+    assert all(entry["provider"] == "stub" for entry in references)
+    assert (run_dir / "references" / "character.png").is_file()
+
+    shots = json.loads((run_dir / "shots.json").read_text(encoding="utf-8"))
+    assert all(len(shot["references"]) == 2 for shot in shots)
+    assert shots[0]["references"][0].endswith("character.png")
+    assert shots[0]["references"][1].endswith("shot_01_hook_scene.png")
+
+    metrics = _manifest(run_dir)["stages"]["07_generation"]["metrics"]
+    assert metrics["references"] == 4
+    assert "references.json" in _manifest(run_dir)["stages"]["07_generation"]["artifacts"]
+
+
+def test_references_can_be_switched_off(tmp_path: pathlib.Path) -> None:
+    result = run_pipeline(_request(tmp_path, references=False))
+
+    assert result["ok"] is True, result.get("error")
+    run_dir = tmp_path / "run"
+    assert not (run_dir / "references.json").exists()
+    shots = json.loads((run_dir / "shots.json").read_text(encoding="utf-8"))
+    assert all(shot["references"] == [] for shot in shots)
+    assert _manifest(run_dir)["stages"]["07_generation"]["metrics"]["references"] == 0
+
+
+def test_a_small_shot_is_lifted_to_the_master(tmp_path: pathlib.Path) -> None:
+    shots = StubShotProvider(preset="ultrafast", size="540x960")
+
+    result = run_pipeline(_request(tmp_path, upscaler="ffmpeg"), shots=shots)
+
+    assert result["ok"] is True, result.get("error")
+    run_dir = tmp_path / "run"
+    recorded = json.loads((run_dir / "shots.json").read_text(encoding="utf-8"))
+    assert {shot["upscale"]["method"] for shot in recorded} == {"ffmpeg"}
+    assert all(shot["upscale"]["upscaled"] for shot in recorded)
+    assert all(shot["check"]["ok"] for shot in recorded)
+    probe = probe_media(run_dir / "final.mp4")
+    assert (probe.width, probe.height) == (1080, 1920)
+    assert _manifest(run_dir)["stages"]["07_generation"]["metrics"]["upscaled"] == 3
+
+
+def test_a_small_shot_fails_when_upscaling_is_off(tmp_path: pathlib.Path) -> None:
+    shots = StubShotProvider(preset="ultrafast", size="540x960")
+
+    result = run_pipeline(_request(tmp_path, upscaler="none"), shots=shots)
+
+    assert result["ok"] is False
+    assert result["failed_stage"] == "07_generation"
+    assert "1080x1920" in result["error"]
+
+
+def test_changing_the_upscaler_on_resume_is_refused(tmp_path: pathlib.Path) -> None:
+    assert run_pipeline(_request(tmp_path, upscaler="ffmpeg"))["ok"] is True
+
+    with pytest.raises(PipelineError, match="upscaler"):
+        run_pipeline(_request(tmp_path, upscaler="none"))

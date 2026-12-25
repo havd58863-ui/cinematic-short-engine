@@ -91,6 +91,17 @@ def build_parser() -> argparse.ArgumentParser:
     pipeline.add_argument("--allow-fallback", action="store_true", help="Allow the Kokoro fallback")
     pipeline.add_argument("--approval", default="approved", choices=["approved", "rejected"])
     pipeline.add_argument("--rejection-reason", default=None)
+    pipeline.add_argument(
+        "--no-references",
+        action="store_true",
+        help="Skip the character and scene reference images before shooting",
+    )
+    pipeline.add_argument(
+        "--upscaler",
+        default="auto",
+        choices=["auto", "realesrgan", "ffmpeg", "none"],
+        help="auto prefers Real-ESRGAN when REALESRGAN_BIN is set, else FFmpeg",
+    )
     pipeline.add_argument("--no-resume", action="store_true")
     pipeline.add_argument("--preset", default="veryfast")
     pipeline.add_argument("--json", action="store_true")
@@ -133,6 +144,8 @@ def main(argv: list[str] | None = None) -> int:
                 "offline": not args.live,
                 "allow_fallback": args.allow_fallback,
                 "approval": args.approval,
+                "references": not args.no_references,
+                "upscaler": args.upscaler,
                 "resume": not args.no_resume,
                 "preset": args.preset,
             }

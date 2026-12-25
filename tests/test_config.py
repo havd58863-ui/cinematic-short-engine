@@ -11,6 +11,7 @@ from engine.config import (
     load_cross_account_terms,
     load_models_config,
     load_quality_gates_config,
+    load_reactor_config,
     load_voices_config,
     validate_configuration,
 )
@@ -33,7 +34,13 @@ def test_configuration_validation_passes() -> None:
     result = validate_configuration()
     assert result["ok"] is True
     assert result["technical_master"] == {"resolution": [1080, 1920], "fps": 30}
-    assert result["schema_versions"] == {"models": 1, "voices": 1, "quality_gates": 1}
+    assert result["schema_versions"] == {
+        "models": 1,
+        "voices": 1,
+        "quality_gates": 1,
+        "reactor": 1,
+    }
+    assert result["reactor"]["default_model"] == "reactor/longlive-v2"
     assert "@sha256:" in result["writer_model"]
 
 
@@ -153,3 +160,69 @@ def test_cross_account_terms_must_map_to_an_existing_rule(config_copy: pathlib.P
     _rewrite(path, mutate)
     with pytest.raises(ConfigError, match="only 3 rules exist"):
         load_cross_account_terms("account_01_psychology", config_copy)
+
+
+def test_reactor_policy_loads_the_economy_models() -> None:
+    config = load_reactor_config()
+
+    assert config["default_model"] == "reactor/longlive-v2"
+    assert config["reference_model"] == "reactor/helios"
+    assert config["models"]["reactor/helios"]["references"] == "image_b64"
+    assert config["models"]["reactor/longlive-v2"]["prompt_command"] == "set_shot"
+    assert config["session"]["max_sessions_per_token"] == 1
+    assert config["session"]["max_session_seconds"] == pytest.approx(90.0)
+    assert config["budget"]["max_usd_per_shot"] == pytest.approx(0.30)
+    assert config["api"]["base_url"] == "https://api.reactor.inc"
+
+
+def _edit_reactor(config_copy: pathlib.Path, mutate) -> pathlib.Path:
+    path = config_copy / "reactor.yaml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    mutate(document)
+    path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    return config_copy
+
+
+def test_reactor_refuses_a_default_off_the_cheapest_tier(config_copy: pathlib.Path) -> None:
+    def mutate(document: dict) -> None:
+        document["video"]["economy"]["reactor/longlive-v2"]["cost_per_minute_usd"] = 0.05
+        document["video"]["default_model"] = "reactor/helios"
+
+    with pytest.raises(ConfigError, match="cheapest tier"):
+        load_reactor_config(_edit_reactor(config_copy, mutate))
+
+
+def test_reactor_refuses_a_multi_session_token(config_copy: pathlib.Path) -> None:
+    def mutate(document: dict) -> None:
+        document["session"]["max_sessions_per_token"] = 5
+
+    with pytest.raises(ConfigError, match="must stay 1"):
+        load_reactor_config(_edit_reactor(config_copy, mutate))
+
+
+def test_reactor_refuses_a_reference_model_without_image_support(
+    config_copy: pathlib.Path,
+) -> None:
+    def mutate(document: dict) -> None:
+        document["video"]["reference_model"] = "reactor/longlive-v2"
+
+    with pytest.raises(ConfigError, match="cannot accept reference images"):
+        load_reactor_config(_edit_reactor(config_copy, mutate))
+
+
+def test_reactor_refuses_a_model_outside_the_economy_list(config_copy: pathlib.Path) -> None:
+    def mutate(document: dict) -> None:
+        document["video"]["default_model"] = "reactor/fast-h3-omni"
+
+    with pytest.raises(ConfigError, match="not in video.economy"):
+        load_reactor_config(_edit_reactor(config_copy, mutate))
+
+
+def test_reactor_refuses_a_token_that_expires_before_the_session_cap(
+    config_copy: pathlib.Path,
+) -> None:
+    def mutate(document: dict) -> None:
+        document["session"]["token_lifetime_seconds"] = 10
+
+    with pytest.raises(ConfigError, match="must outlast"):
+        load_reactor_config(_edit_reactor(config_copy, mutate))
