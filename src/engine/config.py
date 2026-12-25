@@ -1,4 +1,10 @@
-"""Configuration loading and two-account DNA separation checks."""
+"""Configuration loading and two-account DNA separation checks.
+
+Every YAML file the engine trusts is read through one explicit function that
+validates the document before returning a normalized view. Callers never read
+raw YAML directly, so a drifted or hand-edited file fails by name instead of
+reaching generation.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +18,14 @@ ACCOUNT_FILES: dict[str, str] = {
     "account_01_psychology": "account_01_psychology.yaml",
     "account_02_storytelling": "account_02_storytelling.yaml",
 }
+
+# voices.yaml predates full account ids; this mapping is the only place that knows both.
+VOICE_ACCOUNT_KEYS: dict[str, str] = {
+    "account_01_psychology": "account_01",
+    "account_02_storytelling": "account_02",
+}
+
+SUPPORTED_SCHEMA_VERSION = 1
 
 
 class ConfigError(RuntimeError):
@@ -48,6 +62,46 @@ def load_yaml(path: pathlib.Path) -> dict[str, Any]:
     return value
 
 
+def _mapping(value: Any, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ConfigError(f"{label} must be a mapping")
+    return value
+
+
+def _text(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{label} must be non-empty text")
+    return value
+
+
+def _number(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{label} must be a number")
+    return float(value)
+
+
+def _string_list(value: Any, label: str) -> list[str]:
+    if not isinstance(value, list) or not value:
+        raise ConfigError(f"{label} must be a non-empty list of strings")
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(f"{label} must contain only non-empty strings")
+    return value
+
+
+def _check_schema_version(path: pathlib.Path, document: dict[str, Any]) -> int:
+    """Return the document schema version; a missing key means the supported version."""
+    version = document.get("schema_version", SUPPORTED_SCHEMA_VERSION)
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ConfigError(f"{path.name} schema_version must be an integer, got {version!r}")
+    if version != SUPPORTED_SCHEMA_VERSION:
+        raise ConfigError(
+            f"{path.name} schema_version {version} is unsupported; this engine reads version "
+            f"{SUPPORTED_SCHEMA_VERSION}"
+        )
+    return version
+
+
 def list_accounts(config_dir: str | pathlib.Path | None = None) -> list[str]:
     root = find_config_dir(config_dir)
     present: list[str] = []
@@ -75,6 +129,270 @@ def load_account(
     return account
 
 
+def load_cross_account_terms(
+    account_id: str,
+    config_dir: str | pathlib.Path | None = None,
+) -> list[dict[str, Any]]:
+    """Resolve the concrete forbidden terms behind each cross_account_forbidden rule.
+
+    Each account declares `cross_account_terms: [{term, rule}]` where `rule` is the
+    1-based index of the prose rule in `cross_account_forbidden`, so the detection
+    vocabulary cannot drift away from the DNA rule it enforces.
+    """
+    account = load_account(account_id, config_dir)
+    rules = _string_list(
+        account.get("cross_account_forbidden"),
+        f"{account_id}.cross_account_forbidden",
+    )
+    raw_terms = account.get("cross_account_terms")
+    if not isinstance(raw_terms, list) or not raw_terms:
+        raise ConfigError(f"{account_id} must declare cross_account_terms for its forbidden rules")
+
+    terms: list[dict[str, Any]] = []
+    covered: set[int] = set()
+    for entry in raw_terms:
+        entry = _mapping(entry, f"{account_id}.cross_account_terms entry")
+        term = _text(entry.get("term"), f"{account_id}.cross_account_terms.term").strip().lower()
+        rule_index = entry.get("rule")
+        if isinstance(rule_index, bool) or not isinstance(rule_index, int):
+            raise ConfigError(f"{account_id}.cross_account_terms[{term}] rule must be an integer index")
+        if not 1 <= rule_index <= len(rules):
+            raise ConfigError(
+                f"{account_id}.cross_account_terms[{term}] points at rule {rule_index}, "
+                f"but only {len(rules)} rules exist"
+            )
+        covered.add(rule_index)
+        terms.append({"term": term, "rule": rules[rule_index - 1]})
+
+    uncovered = [rules[index - 1] for index in range(1, len(rules) + 1) if index not in covered]
+    if uncovered:
+        raise ConfigError(
+            f"{account_id}.cross_account_terms leaves rules without any detectable term: {uncovered}"
+        )
+    return terms
+
+
+def load_models_config(config_dir: str | pathlib.Path | None = None) -> dict[str, Any]:
+    """Load the LLM policy: smoke model, candidate roles and digest-pinned selections."""
+    root = find_config_dir(config_dir)
+    path = root / "models.yaml"
+    document = load_yaml(path)
+    version = _check_schema_version(path, document)
+
+    ollama = _mapping(document.get("ollama"), "models.yaml#ollama")
+    base_url_env = _text(ollama.get("base_url_env"), "models.yaml#ollama.base_url_env")
+    smoke_model = _text(ollama.get("smoke_only_model"), "models.yaml#ollama.smoke_only_model")
+
+    candidates = _mapping(
+        ollama.get("production_candidates"), "models.yaml#ollama.production_candidates"
+    )
+    for role, models in candidates.items():
+        if models:
+            _string_list(models, f"models.yaml#ollama.production_candidates.{role}")
+
+    selected = _mapping(ollama.get("selected"), "models.yaml#ollama.selected")
+    pinned: dict[str, str] = {}
+    for role, model in selected.items():
+        if role not in candidates:
+            # Documentation keys such as locked_via / digest_change_rule live beside roles.
+            _text(model, f"models.yaml#ollama.selected.{role}")
+            continue
+        if model is None:
+            continue
+        model = _text(model, f"models.yaml#ollama.selected.{role}")
+        if "@sha256:" not in model:
+            raise ConfigError(
+                f"models.yaml#ollama.selected.{role} must be pinned by digest "
+                "(name@sha256:<digest>), never by a moving tag"
+            )
+        pinned[role] = model
+    if "writer" not in pinned:
+        raise ConfigError("models.yaml#ollama.selected.writer must name the production writer model")
+
+    smoke_name = smoke_model.split("@", 1)[0]
+    if any(model.split("@", 1)[0] == smoke_name for model in pinned.values()):
+        raise ConfigError(
+            f"models.yaml selects the smoke-only model {smoke_name!r} for production; "
+            "it exists only to prove the structured-JSON path"
+        )
+
+    defaults = _mapping(ollama.get("generation_defaults"), "models.yaml#ollama.generation_defaults")
+    if defaults.get("format") != "json":
+        raise ConfigError("models.yaml#ollama.generation_defaults.format must be 'json'")
+    temperature = _number(
+        defaults.get("temperature"), "models.yaml#ollama.generation_defaults.temperature"
+    )
+    if not 0 <= temperature <= 1:
+        raise ConfigError("models.yaml#ollama.generation_defaults.temperature must be within [0, 1]")
+    max_retries = defaults.get("max_retries")
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+        raise ConfigError(
+            "models.yaml#ollama.generation_defaults.max_retries must be an integer >= 0"
+        )
+
+    return {
+        "schema_version": version,
+        "base_url_env": base_url_env,
+        "smoke_only_model": smoke_model,
+        "production_candidates": {role: list(models or []) for role, models in candidates.items()},
+        "selected": pinned,
+        "generation": {
+            "format": "json",
+            "temperature": temperature,
+            "max_retries": max_retries,
+        },
+    }
+
+
+def load_voices_config(config_dir: str | pathlib.Path | None = None) -> dict[str, Any]:
+    """Load voice profiles keyed by full account id, with the fallback policy enforced."""
+    root = find_config_dir(config_dir)
+    path = root / "voices.yaml"
+    document = load_yaml(path)
+    version = _check_schema_version(path, document)
+
+    engines = _mapping(document.get("engines"), "voices.yaml#engines")
+    gemini = _mapping(engines.get("gemini_tts"), "voices.yaml#engines.gemini_tts")
+    probe_order = _string_list(
+        gemini.get("model_probe_order"), "voices.yaml#engines.gemini_tts.model_probe_order"
+    )
+    kokoro = _mapping(engines.get("kokoro"), "voices.yaml#engines.kokoro")
+    if kokoro.get("role") != "emergency_fallback_only":
+        raise ConfigError(
+            "voices.yaml#engines.kokoro.role must stay 'emergency_fallback_only'; "
+            "the fallback is announced only with owner approval"
+        )
+
+    accounts: dict[str, dict[str, Any]] = {}
+    for account_id, voice_key in VOICE_ACCOUNT_KEYS.items():
+        profile = _mapping(document.get(voice_key), f"voices.yaml#{voice_key}")
+        if profile.get("engine") != "gemini_tts":
+            raise ConfigError(f"voices.yaml#{voice_key}.engine must be 'gemini_tts' (primary engine)")
+        if profile.get("language") != "en":
+            raise ConfigError(f"voices.yaml#{voice_key}.language must be 'en'")
+        _text(profile.get("style"), f"voices.yaml#{voice_key}.style")
+        voice_name = profile.get("voice_name")
+        if voice_name is not None and not isinstance(voice_name, str):
+            raise ConfigError(f"voices.yaml#{voice_key}.voice_name must be text or null")
+
+        fallback = _mapping(profile.get("fallback"), f"voices.yaml#{voice_key}.fallback")
+        if fallback.get("engine") != "kokoro":
+            raise ConfigError(f"voices.yaml#{voice_key}.fallback.engine must be 'kokoro'")
+        fallback_voice = _text(
+            fallback.get("voice_name"), f"voices.yaml#{voice_key}.fallback.voice_name"
+        )
+        speed = _number(fallback.get("speed"), f"voices.yaml#{voice_key}.fallback.speed")
+        if not 0 < speed <= 2:
+            raise ConfigError(f"voices.yaml#{voice_key}.fallback.speed must be within (0, 2]")
+
+        accounts[account_id] = {
+            "engine": "gemini_tts",
+            "model": profile.get("model"),
+            "voice_name": voice_name,
+            "language": "en",
+            "fallback": {"engine": "kokoro", "voice_name": fallback_voice, "speed": speed},
+        }
+
+    return {
+        "schema_version": version,
+        "engines": {
+            "gemini_tts": {"model_probe_order": probe_order},
+            "kokoro": {"role": kokoro["role"], "version": kokoro.get("version")},
+        },
+        "accounts": accounts,
+    }
+
+
+def load_quality_gates_config(config_dir: str | pathlib.Path | None = None) -> dict[str, Any]:
+    """Load the technical/content gates that must stay fixed for the house master."""
+    root = find_config_dir(config_dir)
+    path = root / "quality_gates.yaml"
+    document = load_yaml(path)
+    version = _check_schema_version(path, document)
+
+    technical = _mapping(document.get("technical"), "quality_gates.yaml#technical")
+    resolution = technical.get("resolution")
+    if resolution != [1080, 1920]:
+        raise ConfigError(
+            "quality_gates.yaml#technical.resolution must stay [1080, 1920] unless the DNA is versioned"
+        )
+    if technical.get("fps") != 30:
+        raise ConfigError("quality_gates.yaml#technical.fps must stay 30 unless the DNA is versioned")
+    audio = _mapping(technical.get("audio"), "quality_gates.yaml#technical.audio")
+    if audio.get("channels") != 2:
+        raise ConfigError("quality_gates.yaml#technical.audio.channels must be 2 (stereo master)")
+    if audio.get("production_rate") != 48000:
+        raise ConfigError("quality_gates.yaml#technical.audio.production_rate must be 48000")
+
+    loudness = _mapping(
+        technical.get("loudness_lufs_integrated"),
+        "quality_gates.yaml#technical.loudness_lufs_integrated",
+    )
+    target = _number(
+        loudness.get("target"), "quality_gates.yaml#technical.loudness_lufs_integrated.target"
+    )
+    tolerance = _number(
+        loudness.get("tolerance"), "quality_gates.yaml#technical.loudness_lufs_integrated.tolerance"
+    )
+    if target >= 0 or tolerance <= 0:
+        raise ConfigError(
+            "quality_gates.yaml loudness target must be negative with a positive tolerance"
+        )
+    true_peak = _number(
+        technical.get("true_peak_dbtp_max"), "quality_gates.yaml#technical.true_peak_dbtp_max"
+    )
+    if true_peak >= 0:
+        raise ConfigError("quality_gates.yaml#technical.true_peak_dbtp_max must be below 0 dBTP")
+
+    content = _mapping(document.get("content"), "quality_gates.yaml#content")
+    hook_seconds = _number(
+        content.get("hook_within_seconds"), "quality_gates.yaml#content.hook_within_seconds"
+    )
+    if not 0 < hook_seconds <= 10:
+        raise ConfigError("quality_gates.yaml#content.hook_within_seconds must be within (0, 10]")
+    wer = _number(
+        content.get("wer_spoken_vs_script_max"), "quality_gates.yaml#content.wer_spoken_vs_script_max"
+    )
+    if not 0 <= wer <= 1:
+        raise ConfigError("quality_gates.yaml#content.wer_spoken_vs_script_max must be within [0, 1]")
+    for flag in ("every_shot_needs_why", "every_effect_needs_why", "account_dna_check"):
+        if content.get(flag) is not True:
+            raise ConfigError(
+                f"quality_gates.yaml#content.{flag} must stay true; "
+                "no element check and no account check may be silently skipped"
+            )
+
+    severity = _mapping(document.get("severity"), "quality_gates.yaml#severity")
+    for level in ("critical", "high", "medium", "low"):
+        _text(severity.get(level), f"quality_gates.yaml#severity.{level}")
+
+    approvals = _string_list(document.get("human_approvals"), "quality_gates.yaml#human_approvals")
+    if "final_video" not in approvals:
+        raise ConfigError("quality_gates.yaml#human_approvals must keep the final_video gate")
+
+    return {
+        "schema_version": version,
+        "technical": {
+            "resolution": resolution,
+            "fps": 30,
+            "channels": 2,
+            "production_rate": 48000,
+            "loudness_target_lufs": target,
+            "loudness_tolerance_lu": tolerance,
+            "true_peak_dbtp_max": true_peak,
+        },
+        "content": {
+            "hook_within_seconds": hook_seconds,
+            "wer_spoken_vs_script_max": wer,
+            "every_shot_needs_why": True,
+            "every_effect_needs_why": True,
+            "account_dna_check": True,
+        },
+        "severity": {level: severity[level] for level in ("critical", "high", "medium", "low")},
+        "human_approvals": approvals,
+    }
+
+
 def _require_fields(account_id: str, account: dict[str, Any], fields: tuple[str, ...]) -> None:
     missing = [field for field in fields if field not in account]
     if missing:
@@ -97,6 +415,7 @@ def validate_configuration(config_dir: str | pathlib.Path | None = None) -> dict
             raise ConfigError(f"{account_id} must declare non-empty cross_account_forbidden rules")
         if account.get("language", {}).get("voice") != "en":
             raise ConfigError(f"{account_id} violates the DNA English-voice rule")
+        load_cross_account_terms(account_id, root)
 
     psych = accounts["account_01_psychology"]
     story = accounts["account_02_storytelling"]
@@ -117,26 +436,25 @@ def validate_configuration(config_dir: str | pathlib.Path | None = None) -> dict
     if psych.get("name") == story.get("name"):
         raise ConfigError("The two accounts must have distinct names")
 
-    voices = load_yaml(root / "voices.yaml")
+    voices = load_voices_config(root)
     for account_id, account in accounts.items():
         ref = str(account.get("voice", {}).get("profile_ref", ""))
-        if not ref.startswith("voices.yaml#"):
-            raise ConfigError(f"{account_id} has an invalid voice profile reference: {ref!r}")
-        profile_key = ref.split("#", 1)[1]
-        profile = voices.get(profile_key)
-        if not isinstance(profile, dict):
-            raise ConfigError(f"Voice profile {profile_key!r} is missing from voices.yaml")
-        if profile.get("engine") != "gemini_tts":
-            raise ConfigError(f"Voice profile {profile_key!r} must use Gemini TTS as the primary engine")
+        expected = f"voices.yaml#{VOICE_ACCOUNT_KEYS[account_id]}"
+        if ref != expected:
+            raise ConfigError(f"{account_id} must reference {expected}, got {ref!r}")
 
-    quality = load_yaml(root / "quality_gates.yaml")
-    technical = quality.get("technical", {})
-    if technical.get("resolution") != [1080, 1920] or technical.get("fps") != 30:
-        raise ConfigError("Technical master must remain 1080x1920 at 30fps unless the DNA is versioned")
+    quality = load_quality_gates_config(root)
+    models = load_models_config(root)
+    technical = quality["technical"]
 
     return {
         "ok": True,
         "config_dir": str(root),
+        "schema_versions": {
+            "models": models["schema_version"],
+            "voices": voices["schema_version"],
+            "quality_gates": quality["schema_version"],
+        },
         "accounts": {
             account_id: {
                 "name": account["name"],
@@ -146,4 +464,5 @@ def validate_configuration(config_dir: str | pathlib.Path | None = None) -> dict
             for account_id, account in accounts.items()
         },
         "technical_master": {"resolution": technical["resolution"], "fps": technical["fps"]},
+        "writer_model": models["selected"]["writer"],
     }

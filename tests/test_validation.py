@@ -9,6 +9,8 @@ from engine.validation import (
     FailureCode,
     ScriptConstraints,
     ValidationStatus,
+    detect_cross_account_leaks,
+    load_account_leaks,
     load_script_constraints,
     validate_script,
 )
@@ -25,6 +27,7 @@ def filler(tag: str, count: int) -> str:
 
 def valid_psych() -> dict:
     return {
+        "account": PSYCH.account.value,
         "title": "The Weight of Quiet",
         "hook_family": "recognition",
         "visual_metaphor": "A phone glowing face-up in an empty room.",
@@ -209,3 +212,59 @@ def test_editor_extras_require_justified_edits():
     assert few[0].code is FailureCode.EDITS_TOO_FEW
     no_why = validate_editor_extras({"edits": [{"where": "a", "change": "b", "why": ""}] * 4})
     assert no_why and no_why[0].code is FailureCode.EDIT_WHY_MISSING
+
+
+def test_declared_account_must_match_the_constraints():
+    obj = valid_psych()
+    obj["account"] = AccountId.STORYTELLING.value
+    report = validate_script(obj, PSYCH)
+    issue = next(i for i in report.issues if i.code is FailureCode.ACCOUNT_MISMATCH)
+    assert issue.expected == AccountId.PSYCHOLOGY.value
+    assert issue.actual == AccountId.STORYTELLING.value
+    assert report.status is ValidationStatus.REPAIR_REQUIRED
+
+
+def test_unknown_account_value_is_named():
+    obj = valid_psych()
+    obj["account"] = "account_03_unknown"
+    report = validate_script(obj, PSYCH)
+    issue = next(i for i in report.issues if i.code is FailureCode.ACCOUNT_MISMATCH)
+    assert "account_03_unknown" in issue.actual
+
+
+def test_matching_account_is_recorded_in_metrics():
+    report = validate_script(valid_psych(), PSYCH)
+    assert report.status is ValidationStatus.PASSED
+    assert report.metrics["account"] == AccountId.PSYCHOLOGY.value
+    assert report.metrics["declared_account"] == AccountId.PSYCHOLOGY.value
+
+
+def test_forbidden_cross_account_term_is_flagged():
+    obj = valid_psych()
+    obj["final_line"] = filler("f", 15) + " Once upon a time."
+    report = validate_script(
+        obj, PSYCH, forbidden_terms=load_account_leaks(AccountId.PSYCHOLOGY)
+    )
+    issue = next(i for i in report.issues if i.code is FailureCode.CROSS_ACCOUNT_TERM)
+    assert issue.actual == "found: 'once upon a time'"
+    assert "storybook" in issue.repair_hint.lower() or "forbids" in issue.repair_hint
+    assert report.metrics["cross_account_terms"] == 1
+
+
+def test_cross_account_terms_are_ignored_when_not_supplied():
+    obj = valid_psych()
+    obj["final_line"] = filler("f", 15) + " Once upon a time."
+    assert FailureCode.CROSS_ACCOUNT_TERM not in codes(validate_script(obj, PSYCH))
+
+
+def test_detect_cross_account_leaks_matches_whole_phrases():
+    assert [leak.term for leak in detect_cross_account_leaks(
+        "It ends like a fairy tale.", AccountId.PSYCHOLOGY
+    )] == ["fairy tale"]
+    assert detect_cross_account_leaks("He shelved the storybooks.", AccountId.PSYCHOLOGY) == []
+    assert detect_cross_account_leaks(
+        "Attention narrows under uncertainty.", AccountId.PSYCHOLOGY
+    ) == []
+    assert [leak.term for leak in detect_cross_account_leaks(
+        "The psychological mechanism explains why you wait.", AccountId.STORYTELLING
+    )] == ["psychological mechanism", "explains why you"]

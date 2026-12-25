@@ -51,3 +51,10 @@ cross_account_forbidden:
   - "No psychology-lesson structure or mechanism explanation as core (Account 1 territory)."
   - "No controlled 'cinematic educator' voice."
   - "No abstract metaphor landscapes replacing story worlds."
+# Concrete words that carry another account's identity. `rule` is the 1-based index
+# above, so detection can never drift away from the DNA rule it enforces.
+cross_account_terms:
+  - {term: "psychological mechanism", rule: 1}
+  - {term: "explains why you", rule: 1}
+  - {term: "cinematic educator", rule: 2}
+  - {term: "metaphor landscape", rule: 3}
