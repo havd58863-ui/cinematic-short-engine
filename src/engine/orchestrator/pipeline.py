@@ -18,6 +18,7 @@ from typing import Any
 
 from pydantic import Field
 
+from engine.alerts import notify_stage_failure
 from engine.approvals import (
     APPROVALS_NAME,
     ApprovalChannel,
@@ -50,6 +51,8 @@ from engine.contracts import (
     SubtitleCue,
 )
 from engine.edit.render import MediaError, render_edl
+from engine.lock import RunLockedError, run_lock
+from engine.preflight import PreflightError, check_live_secrets
 from engine.qa.gates import run_quality_gates
 from engine.stages import (
     MANIFEST_NAME,
@@ -299,7 +302,10 @@ def _stage_voice(ctx: PipelineContext) -> StageOutcome:
             artifacts=artifacts,
             metrics={
                 "engine": synthesis.engine,
-                "fallback": bool(synthesis.fallback_reason),
+                "model": synthesis.model or "unknown",
+                "attempts": synthesis.attempts,
+                "fallback": synthesis.engine != "gemini_tts",
+                "fallback_reason": synthesis.fallback_reason or "",
                 "lufs_after": master.lufs_after,
                 "master_mode": master.mode,
             },
@@ -358,6 +364,8 @@ def _stage_generation(ctx: PipelineContext) -> StageOutcome:
     artifacts = [SHOTS_NAME, *(f"{SHOTS_DIR}/{result.shot_id}.mp4" for result in results)]
     if references:
         artifacts.insert(1, REFERENCES_NAME)
+    spent = sum(result.estimated_usd or 0.0 for result in results)
+    warnings = sum(len(result.warnings) for result in results)
     return StageOutcome(
         result=StageResult(
             stage=stage,
@@ -368,6 +376,9 @@ def _stage_generation(ctx: PipelineContext) -> StageOutcome:
                 "provider": ctx.shots.name,
                 "references": len(references),
                 "upscaled": upscaled,
+                "spent_usd": round(spent, 4),
+                "skipped_references": sum(len(result.skipped_references) for result in results),
+                "reference_warnings": warnings,
             },
         ),
         artifacts=artifacts,
@@ -377,6 +388,12 @@ def _stage_generation(ctx: PipelineContext) -> StageOutcome:
 def _stage_edit(ctx: PipelineContext) -> StageOutcome:
     stage = StageName.EDIT
     edl = EDL.model_validate(_read_json(ctx.output / EDL_NAME))
+    if edl.account is not ctx.request.account:
+        return _failed(
+            stage,
+            f"edl.json belongs to {edl.account.value}, not {ctx.request.account.value}; "
+            "editing across accounts is refused",
+        )
     cues = _read_cues(ctx.output / CUES_NAME)
     try:
         render = render_edl(
@@ -492,10 +509,15 @@ def _stage_delivery(ctx: PipelineContext) -> StageOutcome:
     approved = [
         event
         for event in load_approvals(ctx.output)
-        if event.run_id == ctx.request.run_id and event.decision is ApprovalDecision.APPROVED
+        if event.run_id == ctx.request.run_id
+        and event.decision is ApprovalDecision.APPROVED
+        and (event.account is None or event.account is ctx.request.account)
     ]
     if not approved:
-        return _failed(stage, "delivery needs an approved event in approvals.jsonl")
+        return _failed(
+            stage,
+            "delivery needs an approved event for this run and account in approvals.jsonl",
+        )
 
     _write_json(
         ctx.output / DELIVERY_NAME,
@@ -568,7 +590,57 @@ def _build_approvals(request: PipelineRequest) -> ApprovalChannel:
     return StubApprovalChannel([(ApprovalDecision.APPROVED.value, None)])
 
 
+def _live_preflight(request: PipelineRequest) -> None:
+    """A live run checks every key up front, so a later stage cannot fail after a spend."""
+    try:
+        check_live_secrets(references=request.references)
+    except PreflightError as exc:
+        raise PipelineError(str(exc)) from exc
+
+
+def _stage_failed_notice(ctx: PipelineContext, stage: StageName, outcome: StageOutcome) -> None:
+    """A failure is announced to the owner; an alert never changes the outcome."""
+    error = outcome.result.error or "no error recorded"
+    notified = notify_stage_failure(
+        run_id=ctx.request.run_id,
+        account=ctx.request.account.value,
+        stage=stage.value,
+        error=error,
+    )
+    outcome.result.metrics["failure_alerted"] = bool(notified)
+
+
 def run_pipeline(
+    request: PipelineRequest,
+    *,
+    script_client: Any = None,
+    voice: VoiceSynthesizer | None = None,
+    shots: ShotProvider | None = None,
+    approvals: ApprovalChannel | None = None,
+    references_provider: ReferenceProvider | None = None,
+    upscaler: Upscaler | None = None,
+    approval_timeout: float = 900.0,
+) -> dict[str, Any]:
+    """Preflight a live run, take the run lock, then run every stage."""
+    if not request.offline:
+        _live_preflight(request)
+    try:
+        with run_lock(request.output_dir):
+            return _execute(
+                request,
+                script_client=script_client,
+                voice=voice,
+                shots=shots,
+                approvals=approvals,
+                references_provider=references_provider,
+                upscaler=upscaler,
+                approval_timeout=approval_timeout,
+            )
+    except RunLockedError as exc:
+        raise PipelineError(str(exc)) from exc
+
+
+def _execute(
     request: PipelineRequest,
     *,
     script_client: Any = None,
@@ -635,7 +707,10 @@ def run_pipeline(
 
     def bind(stage: StageName) -> StageRunner:
         def runner(_output: pathlib.Path) -> StageOutcome:
-            return _RUNNERS[stage](ctx)
+            outcome = _RUNNERS[stage](ctx)
+            if outcome.result.status is StageStatus.FAILED and not request.offline:
+                _stage_failed_notice(ctx, stage, outcome)
+            return outcome
 
         return runner
 

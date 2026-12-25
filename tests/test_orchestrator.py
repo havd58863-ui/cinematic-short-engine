@@ -1,14 +1,17 @@
 """End-to-end local pipeline: every stage, a rejection with a reason, and a resume."""
 
+import fcntl
 import json
 import pathlib
+from datetime import UTC, datetime
 
 import pytest
 
-from engine.approvals import APPROVALS_NAME, load_approvals
+from engine.approvals import APPROVALS_NAME, load_approvals, record_approval
 from engine.cli import main
-from engine.contracts import AccountId, ApprovalDecision
+from engine.contracts import AccountId, ApprovalDecision, ApprovalEvent, StageName
 from engine.edit.render import run_media_command
+from engine.events import read_events, read_status
 from engine.orchestrator import STAGES, PipelineError, PipelineRequest, run_pipeline
 from engine.qa.gates import probe_media
 from engine.visuals.checks import check_shot
@@ -296,3 +299,125 @@ def test_changing_the_upscaler_on_resume_is_refused(tmp_path: pathlib.Path) -> N
 
     with pytest.raises(PipelineError, match="upscaler"):
         run_pipeline(_request(tmp_path, upscaler="none"))
+
+
+def test_a_live_run_names_every_missing_key_before_spending(tmp_path: pathlib.Path, monkeypatch) -> None:
+    for name in (
+        "CLOUDFLARE_ACCOUNT_ID",
+        "CLOUDFLARE_API_TOKEN",
+        "GEMINI_API_KEY",
+        "REACTOR_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    with pytest.raises(PipelineError, match="missing GEMINI_API_KEY") as caught:
+        run_pipeline(_request(tmp_path, offline=False))
+
+    message = str(caught.value)
+    for name in ("CLOUDFLARE_API_TOKEN", "REACTOR_API_KEY", "TELEGRAM_CHAT_ID"):
+        assert name in message
+    assert not (tmp_path / "run" / "run_manifest.json").exists()
+
+
+def test_an_offline_run_skips_the_live_preflight(tmp_path: pathlib.Path, monkeypatch) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    assert run_pipeline(_request(tmp_path))["ok"] is True
+
+
+def test_every_stage_is_appended_to_the_event_log(tmp_path: pathlib.Path) -> None:
+    result = run_pipeline(_request(tmp_path))
+    assert result["ok"] is True, result.get("error")
+
+    events = read_events(tmp_path / "run")
+
+    assert [event["stage"] for event in events] == [stage.value for stage in STAGES]
+    assert {event["status"] for event in events} == {"completed"}
+    assert all(event["duration_seconds"] is not None for event in events)
+    assert all(event["run_id"] == "pipe-test" for event in events)
+
+
+def test_the_status_snapshot_reports_the_finished_run(tmp_path: pathlib.Path) -> None:
+    assert run_pipeline(_request(tmp_path))["ok"] is True
+
+    status = read_status(tmp_path / "run")
+
+    assert status is not None
+    assert status["state"] == "completed"
+    assert status["run_id"] == "pipe-test"
+    assert status["account"] == AccountId.PSYCHOLOGY.value
+    assert set(status["stages"]) == {stage.value for stage in STAGES}
+    assert status["elapsed_seconds"] > 0
+
+
+def test_a_rejection_leaves_the_status_snapshot_on_failed(tmp_path: pathlib.Path) -> None:
+    assert run_pipeline(_request(tmp_path, approval="rejected"))["ok"] is False
+
+    status = read_status(tmp_path / "run")
+
+    assert status is not None
+    assert status["state"] == "failed"
+    assert status["current_stage"] == "10_approval"
+
+
+def test_the_manifest_is_written_atomically(tmp_path: pathlib.Path) -> None:
+    run_pipeline(_request(tmp_path))
+
+    leftovers = [path.name for path in (tmp_path / "run").iterdir() if path.name.endswith(".tmp")]
+
+    assert leftovers == []
+
+
+def test_a_second_run_on_the_same_directory_is_refused(tmp_path: pathlib.Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    handle = (run_dir / ".run.lock").open("a+", encoding="utf-8")
+    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        with pytest.raises(PipelineError, match="already being written"):
+            run_pipeline(_request(tmp_path))
+    finally:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+
+    assert run_pipeline(_request(tmp_path))["ok"] is True
+
+
+def test_delivery_refuses_an_approval_stamped_for_the_other_account(tmp_path: pathlib.Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    record_approval(
+        run_dir,
+        ApprovalEvent(
+            run_id="pipe-test",
+            stage=StageName.APPROVAL,
+            approver="owner",
+            decision=ApprovalDecision.APPROVED,
+            decided_at=datetime.now(UTC),
+            artifact_refs=["final.mp4"],
+            account=AccountId.STORYTELLING,
+        ),
+    )
+
+    result = run_pipeline(_request(tmp_path))
+
+    assert result["ok"] is False
+    assert result["failed_stage"] == "11_delivery"
+    assert "account" in result["error"]
+
+
+def test_the_edit_stage_refuses_a_foreign_edl(tmp_path: pathlib.Path) -> None:
+    assert run_pipeline(_request(tmp_path, duration_seconds=5.0))["ok"] is True
+    run_dir = tmp_path / "run"
+    document = json.loads((run_dir / "edl.json").read_text(encoding="utf-8"))
+    document["account"] = AccountId.STORYTELLING.value
+    (run_dir / "edl.json").write_text(json.dumps(document), encoding="utf-8")
+    (run_dir / "final.mp4").unlink()
+
+    result = run_pipeline(_request(tmp_path))
+
+    assert result["ok"] is False
+    assert result["failed_stage"] == "08_edit"
+    assert "editing across accounts" in result["error"]

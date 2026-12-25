@@ -25,6 +25,12 @@ VOICE_ACCOUNT_KEYS: dict[str, str] = {
     "account_02_storytelling": "account_02",
 }
 
+# A retired model answers only until its shutdown date; a profile that still
+# lists one is refused here rather than failing on the first paid run.
+RETIRED_TTS_MODELS: dict[str, str] = {
+    "gemini-3.1-flash-tts-preview": "retired on 2027-01-30; use gemini-3.8-flash-lite-tts",
+}
+
 SUPPORTED_SCHEMA_VERSION = 1
 
 
@@ -256,6 +262,14 @@ def load_voices_config(config_dir: str | pathlib.Path | None = None) -> dict[str
     probe_order = _string_list(
         gemini.get("model_probe_order"), "voices.yaml#engines.gemini_tts.model_probe_order"
     )
+    if len(set(probe_order)) != len(probe_order):
+        raise ConfigError("voices.yaml#engines.gemini_tts.model_probe_order must not repeat a model")
+    retired = [model for model in probe_order if model in RETIRED_TTS_MODELS]
+    if retired:
+        raise ConfigError(
+            "voices.yaml#engines.gemini_tts.model_probe_order lists "
+            + ", ".join(f"{model} ({RETIRED_TTS_MODELS[model]})" for model in retired)
+        )
     kokoro = _mapping(engines.get("kokoro"), "voices.yaml#engines.kokoro")
     if kokoro.get("role") != "emergency_fallback_only":
         raise ConfigError(
@@ -467,6 +481,7 @@ def validate_configuration(config_dir: str | pathlib.Path | None = None) -> dict
                 "cost_per_minute_usd"
             ],
             "max_usd_per_shot": reactor["budget"]["max_usd_per_shot"],
+            "max_usd_per_run": reactor["budget"]["max_usd_per_run"],
         },
         "accounts": {
             account_id: {
@@ -519,9 +534,17 @@ def load_reactor_config(config_dir: str | pathlib.Path | None = None) -> dict[st
         references = entry.get("references", "none")
         if references not in REFERENCE_MODES:
             raise ConfigError(f"{label}.references must be one of {', '.join(REFERENCE_MODES)}")
+        max_references = entry.get("max_references", 0 if references == "none" else 1)
+        if isinstance(max_references, bool) or not isinstance(max_references, int) or max_references < 0:
+            raise ConfigError(f"{label}.max_references must be a non-negative integer")
+        if references == "none" and max_references != 0:
+            raise ConfigError(f"{label}.max_references must be 0 when references is 'none'")
+        if references != "none" and max_references < 1:
+            raise ConfigError(f"{label}.max_references must be at least 1 when it accepts images")
         models[slug] = {
             "cost_per_minute_usd": cost,
             "references": references,
+            "max_references": max_references,
             "prompt_command": _text(entry.get("prompt_command"), f"{label}.prompt_command"),
             "start_command": _text(entry.get("start_command"), f"{label}.start_command"),
         }
@@ -575,6 +598,14 @@ def load_reactor_config(config_dir: str | pathlib.Path | None = None) -> dict[st
     max_usd = _number(budget.get("max_usd_per_shot"), "reactor.yaml#budget.max_usd_per_shot")
     if max_usd <= 0:
         raise ConfigError("reactor.yaml#budget.max_usd_per_shot must be positive")
+    max_usd_run = _number(
+        budget.get("max_usd_per_run", max_usd * 3), "reactor.yaml#budget.max_usd_per_run"
+    )
+    if max_usd_run < max_usd:
+        raise ConfigError(
+            "reactor.yaml#budget.max_usd_per_run must be at least max_usd_per_shot; "
+            "a run ceiling below one shot can never allow a shot"
+        )
 
     return {
         "schema_version": version,
@@ -593,7 +624,7 @@ def load_reactor_config(config_dir: str | pathlib.Path | None = None) -> dict[st
             "token_lifetime_seconds": token_lifetime,
             "close_reason": close_reason,
         },
-        "budget": {"max_usd_per_shot": max_usd},
+        "budget": {"max_usd_per_shot": max_usd, "max_usd_per_run": max_usd_run},
     }
 
 

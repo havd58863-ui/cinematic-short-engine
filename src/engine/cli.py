@@ -80,7 +80,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--account", default=AccountId.PSYCHOLOGY.value, choices=[a.value for a in AccountId]
     )
     pipeline.add_argument("--output-dir", type=pathlib.Path, help="Defaults to runs/<run-id>")
-    pipeline.add_argument("--run-id", default="pipeline-local")
+    pipeline.add_argument(
+        "--run-id",
+        default=None,
+        help="Defaults to <account>-local, so the two accounts never share a run directory",
+    )
     pipeline.add_argument("--brief", default=None, help="Story brief for the writing stage")
     pipeline.add_argument("--duration", type=float, default=6.0, help="Seconds, 5-8")
     pipeline.add_argument(
@@ -136,10 +140,11 @@ def main(argv: list[str] | None = None) -> int:
             result = run_slice(request)
             exit_code = 0 if result["ok"] else 1
         elif args.command == "run-pipeline":
+            run_id = args.run_id or f"{args.account}-local"
             values = {
                 "account": AccountId(args.account),
-                "output_dir": args.output_dir or pathlib.Path("runs") / args.run_id,
-                "run_id": args.run_id,
+                "output_dir": args.output_dir or pathlib.Path("runs") / run_id,
+                "run_id": run_id,
                 "duration_seconds": args.duration,
                 "offline": not args.live,
                 "allow_fallback": args.allow_fallback,

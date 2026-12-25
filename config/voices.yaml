@@ -3,7 +3,9 @@ schema_version: 1
 engines:
   gemini_tts:
     # The first live run probes which TTS model answers on the owner's key, in this order, then locks it per account.
-    model_probe_order: [gemini-3.8-flash-tts, gemini-3.1-flash-tts-preview]
+    # The provider walks this order on 429/quota: the lite model is the in-provider fallback.
+    # gemini-3.1-flash-tts-preview is retired (2027-01-30) and refused by the config loader.
+    model_probe_order: [gemini-3.8-flash-tts, gemini-3.8-flash-lite-tts]
     control:
       - "voice_name (30 prebuilt voices; male candidates auditioned: Charon, Orus, Fenrir, Iapetus, Enceladus, Umbriel, Algenib, Rasalgethi, Alnilam, Schedar)"
       - "turn-level style: speech_metadata.style (3.8 family) OR concise director instruction prefix (3.1 family)"

@@ -305,3 +305,68 @@ def test_references_refuses_a_dimension_outside_the_range(config_copy: pathlib.P
 
     with pytest.raises(ConfigError, match="width must be an integer within 1..4096"):
         load_references_config(_edit_references(config_copy, mutate))
+
+
+def test_the_probe_order_replaces_the_retired_tts_model(config_copy: pathlib.Path) -> None:
+    order = load_voices_config(config_copy)["engines"]["gemini_tts"]["model_probe_order"]
+
+    assert order == ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"]
+
+
+def test_a_retired_tts_model_is_refused(config_copy: pathlib.Path) -> None:
+    _rewrite(
+        config_copy / "voices.yaml",
+        lambda document: document["engines"]["gemini_tts"].__setitem__(
+            "model_probe_order", ["gemini-3.8-flash-tts", "gemini-3.1-flash-tts-preview"]
+        ),
+    )
+
+    with pytest.raises(ConfigError, match="2027-01-30"):
+        load_voices_config(config_copy)
+
+
+def test_a_repeated_probe_model_is_refused(config_copy: pathlib.Path) -> None:
+    _rewrite(
+        config_copy / "voices.yaml",
+        lambda document: document["engines"]["gemini_tts"].__setitem__(
+            "model_probe_order", ["gemini-3.8-flash-tts", "gemini-3.8-flash-tts"]
+        ),
+    )
+
+    with pytest.raises(ConfigError, match="must not repeat"):
+        load_voices_config(config_copy)
+
+
+def test_the_run_budget_is_read_and_must_cover_one_shot() -> None:
+    budget = load_reactor_config()["budget"]
+
+    assert budget == {"max_usd_per_shot": 0.30, "max_usd_per_run": 0.90}
+
+
+def test_a_run_ceiling_below_one_shot_is_refused(config_copy: pathlib.Path) -> None:
+    _rewrite(
+        config_copy / "reactor.yaml",
+        lambda document: document["budget"].__setitem__("max_usd_per_run", 0.10),
+    )
+
+    with pytest.raises(ConfigError, match="max_usd_per_run"):
+        load_reactor_config(config_copy)
+
+
+def test_only_the_image_model_accepts_one_reference(config_copy: pathlib.Path) -> None:
+    economy = load_reactor_config()["models"]
+
+    assert economy["reactor/longlive-v2"]["max_references"] == 0
+    assert economy["reactor/helios"]["max_references"] == 1
+
+
+def test_a_reference_limit_that_contradicts_the_mode_is_refused(config_copy: pathlib.Path) -> None:
+    _rewrite(
+        config_copy / "reactor.yaml",
+        lambda document: document["video"]["economy"]["reactor/longlive-v2"].__setitem__(
+            "max_references", 1
+        ),
+    )
+
+    with pytest.raises(ConfigError, match="must be 0 when references is 'none'"):
+        load_reactor_config(config_copy)
