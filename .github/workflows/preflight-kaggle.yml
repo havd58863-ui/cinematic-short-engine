@@ -238,8 +238,15 @@ jobs:
           genv = os.environ.get("GITHUB_ENV")
           username = cred["username"] if cred else ""
           if token:
+              # Token-only credentials cannot be written to kaggle.json. Keep the
+              # value in a 0600 file and export only its path, so the secret is
+              # not injected into every later step's environment.
+              token_file = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "kaggle_api_token")
+              with open(token_file, "w", encoding="utf-8") as handle:
+                  handle.write(token)
+              os.chmod(token_file, 0o600)
               if genv:
-                  open(genv, "a").write(f"KAGGLE_API_TOKEN={token}\n")
+                  open(genv, "a").write(f"KAGGLE_TOKEN_FILE={token_file}\n")
               rc, out = cli(["config", "view"], env)
               for line in out.splitlines():
                   if "username" in line.lower() and ":" in line:
@@ -338,6 +345,9 @@ jobs:
       - name: Push probe kernel and wait for the GPU verdict
         run: |
           set -euo pipefail
+          if [ -n "${KAGGLE_TOKEN_FILE:-}" ] && [ -s "$KAGGLE_TOKEN_FILE" ]; then
+            export KAGGLE_API_TOKEN="$(cat "$KAGGLE_TOKEN_FILE")"
+          fi
           kaggle kernels push -p probe --accelerator NvidiaTeslaT4
           kernel_state="timeout"
           for i in $(seq 1 40); do
@@ -359,6 +369,9 @@ jobs:
         if: always()
         run: |
           set -uo pipefail
+          if [ -n "${KAGGLE_TOKEN_FILE:-}" ] && [ -s "$KAGGLE_TOKEN_FILE" ]; then
+            export KAGGLE_API_TOKEN="$(cat "$KAGGLE_TOKEN_FILE")"
+          fi
           mkdir -p probe_out
           if [ -n "${KAGGLE_USERNAME:-}" ]; then
             kaggle kernels output "$KAGGLE_USERNAME/cine-engine-gpu-probe" -p probe_out || true

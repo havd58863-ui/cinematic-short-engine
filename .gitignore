@@ -5,6 +5,7 @@
 runs/
 artifacts/
 models/
+.openhands/memory/
 
 # Python / Node build products
 __pycache__/

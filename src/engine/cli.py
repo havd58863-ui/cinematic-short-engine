@@ -27,6 +27,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     doctor = sub.add_parser("doctor", help="Inspect local tools without exposing secrets")
     doctor.add_argument("--json", action="store_true")
+    doctor.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit 1 when the image profile is missing a required module or binary",
+    )
+    doctor.add_argument(
+        "--profile",
+        default="core",
+        help="Image profile to require with --strict (see image_profiles in config/toolchain.yaml)",
+    )
 
     validate = sub.add_parser("validate-config", help="Validate DNA account separation and references")
     validate.add_argument("--json", action="store_true")
@@ -43,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command == "doctor":
-            result = diagnose(args.config_dir)
+            result = diagnose(args.config_dir, profile=args.profile if args.strict else None)
         elif args.command == "validate-config":
             result = validate_configuration(args.config_dir)
         elif args.command == "validate-toolchain":
@@ -59,6 +69,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     _emit(result, args.json)
+    if args.command == "doctor" and args.strict:
+        strict = result["strict"]
+        if not strict["ok"]:
+            missing = [
+                *(f"module {module}" for module in strict["missing_modules"]),
+                *(f"binary {binary}" for binary in strict["missing_binaries"]),
+            ]
+            print(
+                f"ERROR: image profile '{strict['profile']}' is missing: {', '.join(missing)}",
+                file=sys.stderr,
+            )
+            return 1
     return 0
 
 

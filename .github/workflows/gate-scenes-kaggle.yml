@@ -473,6 +473,9 @@ jobs:
       - name: Push scene candidate and wait for its matching report
         run: |
           set -euo pipefail
+          if [ -n "${KAGGLE_TOKEN_FILE:-}" ] && [ -s "$KAGGLE_TOKEN_FILE" ]; then
+            export KAGGLE_API_TOKEN="$(cat "$KAGGLE_TOKEN_FILE")"
+          fi
           kaggle kernels output --help >/dev/null
           kaggle kernels push -p scene_gate --accelerator NvidiaTeslaT4
           kernel_state="running"
@@ -548,6 +551,9 @@ jobs:
         if: always()
         run: |
           set -uo pipefail
+          if [ -n "${KAGGLE_TOKEN_FILE:-}" ] && [ -s "$KAGGLE_TOKEN_FILE" ]; then
+            export KAGGLE_API_TOKEN="$(cat "$KAGGLE_TOKEN_FILE")"
+          fi
           mkdir -p scene_out
           kaggle kernels output "$KAGGLE_USERNAME/cine-engine-scene-gate" -p scene_out || true
           find scene_out -type f | sort | head -60

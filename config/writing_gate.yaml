@@ -30,6 +30,12 @@ round1_record:  # evidence retained, losers included (never delete failures)
 # Hard constraints per account (spoken fields only; titles/whys never counted).
 constraints:
   account_01_psychology:
+    # spoken_fields/required_fields mirror the gate harness contract; the engine
+    # reads them through engine.validation.load_script_constraints.
+    spoken_fields: [hook, curiosity, psychological_mechanism, realization, final_line]
+    required_fields:
+      write: [hook, curiosity, psychological_mechanism, realization, final_line, title, hook_family, visual_metaphor]
+      edit: [hook, curiosity, psychological_mechanism, realization, final_line, edits, self_scores]
     total_words: [150, 230]
     hook_field: hook
     hook_max_words: 12
@@ -41,6 +47,10 @@ constraints:
       final_line: [12, 20]
     must_differ: [[psychological_mechanism, realization], [realization, final_line]]
   account_02_storytelling:
+    spoken_fields: [cold_open, question, journey, discovery, emotional_turn, payoff, after_image]
+    required_fields:
+      write: [cold_open, question, journey, discovery, emotional_turn, payoff, after_image, title, world, hero_shot]
+      edit: [cold_open, question, journey, discovery, emotional_turn, payoff, after_image, edits, self_scores]
     total_words: [190, 300]
     beat_budgets:
       cold_open: [12, 22]

@@ -17,6 +17,20 @@ status_values:
   - verified_upstream_tests
   - needs_live_key
   - platform_service
+
+# What each production image MUST provide. `doctor --strict --profile X` and
+# scripts/smoke_image.py both read this map, so a missing package fails CI
+# instead of passing a diagnostic that only prints a list.
+# base = dependencies of every image (the project's own dependency set);
+# each profile adds the tools installed by that image's requirements lock.
+image_profiles:
+  base: [prefect, pydantic]
+  core: [trendspy, feedparser, yt_dlp, screenplain, reactor_sdk, google_genai, telegram_bot, languagetool]
+  media: [ffmpeg, moviepy_opencv_scenedetect, pedalboard_pyloudnorm, faster_whisper]
+  ml: [sentence_transformers, bertopic, keybert]
+  align: [ffmpeg, whisperx]
+  voice-fallback: [kokoro]
+
 tools:
   - id: prefect
     name: Prefect
