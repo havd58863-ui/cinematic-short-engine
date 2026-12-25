@@ -424,17 +424,24 @@ def test_the_edit_stage_refuses_a_foreign_edl(tmp_path: pathlib.Path) -> None:
     assert "editing across accounts" in result["error"]
 
 
-def test_the_script_mode_picks_the_writer(tmp_path: pathlib.Path) -> None:
+def test_the_script_mode_picks_the_writer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from engine.brain.gemini import GeminiClient
     from engine.brain.ollama import OllamaClient
     from engine.brain.stub import PreparedScriptClient, StubScriptClient
     from engine.orchestrator import build_script_client
 
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
     prepared = tmp_path / "script.json"
     prepared.write_text("{}", encoding="utf-8")
 
     assert isinstance(build_script_client(_request(tmp_path)), StubScriptClient)
+    assert isinstance(build_script_client(_request(tmp_path, script_mode="gemini")), GeminiClient)
     assert isinstance(
-        build_script_client(_request(tmp_path, script_mode="auto", offline=False)), OllamaClient
+        build_script_client(_request(tmp_path, script_mode="ollama", offline=False)), OllamaClient
     )
     assert isinstance(
         build_script_client(_request(tmp_path, script_mode="stub", offline=False)), StubScriptClient
@@ -445,6 +452,27 @@ def test_the_script_mode_picks_the_writer(tmp_path: pathlib.Path) -> None:
         ),
         PreparedScriptClient,
     )
+
+
+def test_a_live_auto_run_prefers_the_gemini_key(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from engine.brain.gemini import GeminiClient
+    from engine.brain.ollama import OllamaClient
+    from engine.orchestrator import build_script_client
+
+    live_auto = _request(tmp_path, script_mode="auto", offline=False)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "env-only-key")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    assert isinstance(build_script_client(live_auto), GeminiClient)
+
+    monkeypatch.delenv("GEMINI_API_KEY")
+    assert isinstance(build_script_client(live_auto), OllamaClient)
+
+    monkeypatch.delenv("OLLAMA_BASE_URL")
+    # No key and no local server: Gemini names the missing key instead of a dead port.
+    assert isinstance(build_script_client(live_auto), GeminiClient)
 
 
 def test_a_script_file_needs_the_file_mode(tmp_path: pathlib.Path) -> None:

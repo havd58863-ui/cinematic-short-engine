@@ -143,8 +143,8 @@ def build_parser() -> argparse.ArgumentParser:
     pipeline.add_argument(
         "--script-mode",
         default="auto",
-        choices=["auto", "ollama", "stub", "file"],
-        help="auto: stub when offline, Ollama when live; stub/file skip Ollama (no server on CI)",
+        choices=["auto", "gemini", "ollama", "stub", "file"],
+        help="auto: stub offline, Gemini (or Ollama) live; stub/file skip both writers",
     )
     pipeline.add_argument(
         "--script-file",

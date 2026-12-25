@@ -1,0 +1,159 @@
+"""Gemini API writer for the script stage, running the Gemma 4 models.
+
+The key comes from the environment only. `gemma-4-31b-it` answers first and
+`gemma-4-26b-a4b-it` takes over on 429/500/503 — the errors a free-tier ceiling
+produces. A 400 or 403 stops at the first model: replaying a bad request or a
+bad key against a second model only spends quota for the same refusal.
+
+The free tier allows roughly 16K tokens per minute, so successive calls are
+spaced out; a repair attempt otherwise trips the same ceiling twice and turns a
+fixable draft into a failed run.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+from engine.brain.reply import ScriptReply
+from engine.brain.transport import Transport, TransportError, UrllibTransport
+
+PRIMARY_MODEL = "gemma-4-31b-it"
+FALLBACK_MODEL = "gemma-4-26b-a4b-it"
+# Only these say "come back later"; a bad key or a malformed request never will.
+FALLBACK_STATUSES = frozenset({429, 500, 503})
+API_KEY_ENVS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
+DEFAULT_BACKOFF_SECONDS = 12.0
+TEMPERATURE = 0.7
+
+
+class GeminiWriterError(RuntimeError):
+    """The writer has no key, or the API refused every model it was allowed to try."""
+
+
+class GeminiClient:
+    """Same surface as the Ollama writer, so the stage does not care which one runs."""
+
+    name = "gemini"
+
+    def __init__(
+        self,
+        *,
+        transport: Transport | None = None,
+        environ: Mapping[str, str] | None = None,
+        timeout: float = 120.0,
+        models: Sequence[str] = (PRIMARY_MODEL, FALLBACK_MODEL),
+        backoff_seconds: float = DEFAULT_BACKOFF_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if not models:
+            raise GeminiWriterError("the Gemini writer needs at least one model")
+        self._transport = transport or UrllibTransport()
+        self._env = os.environ if environ is None else environ
+        self._timeout = timeout
+        self._models = tuple(models)
+        self._backoff = backoff_seconds
+        self._sleep = sleep
+        self._clock = clock
+        self._last_call_at: float | None = None
+        self._answered: dict[str, Any] = {}
+
+    @property
+    def model(self) -> str:
+        return self._models[0]
+
+    @property
+    def candidates(self) -> tuple[str, ...]:
+        return self._models
+
+    @property
+    def telemetry(self) -> dict[str, Any]:
+        """What the last successful call did, for the stage metrics. Empty before one."""
+        return dict(self._answered)
+
+    def api_key(self) -> str:
+        for name in API_KEY_ENVS:
+            value = str(self._env.get(name) or "").strip()
+            if value:
+                return value
+        raise GeminiWriterError(
+            "No Gemini key in the environment: set GEMINI_API_KEY (or GOOGLE_API_KEY) before "
+            "running --script-mode gemini; no request was sent"
+        )
+
+    def generate_json(self, prompt: str, *, seed: int = 0) -> ScriptReply:
+        if not prompt.strip():
+            raise GeminiWriterError("Refusing to send an empty prompt")
+        key = self.api_key()
+        notes: list[str] = []
+        for index, model in enumerate(self._models, start=1):
+            self._respect_the_window()
+            payload = {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "temperature": TEMPERATURE,
+                    "candidateCount": 1,
+                    "responseMimeType": "application/json",
+                },
+            }
+            self._last_call_at = self._clock()
+            try:
+                response = self._transport.post_json(
+                    f"{ENDPOINT}/{model}:generateContent",
+                    payload,
+                    timeout=self._timeout,
+                    headers={"x-goog-api-key": key},
+                )
+            except TransportError as exc:
+                message = f"Gemini {model} failed: {exc}"
+                if exc.status in FALLBACK_STATUSES and index < len(self._models):
+                    notes.append(message)
+                    continue
+                raise GeminiWriterError("; ".join([*notes, message])) from exc
+            reply = ScriptReply(
+                model=model,
+                payload=_json_object(response, model),
+                attempts=index,
+                fallback_reason="; ".join(notes) or None,
+            )
+            self._answered = {
+                "answered_model": reply.model,
+                "api_attempts": reply.attempts,
+                "fallback_reason": reply.fallback_reason,
+            }
+            return reply
+        raise GeminiWriterError("; ".join(notes) or "the Gemini writer had no model to try")
+
+    def _respect_the_window(self) -> None:
+        """Wait out the remainder of the backoff since the previous call, if any."""
+        if self._last_call_at is None or self._backoff <= 0:
+            return
+        remaining = self._backoff - (self._clock() - self._last_call_at)
+        if remaining > 0:
+            self._sleep(remaining)
+
+
+def _first_text(response: Mapping[str, Any]) -> str:
+    for candidate in response.get("candidates") or []:
+        content = candidate.get("content") if isinstance(candidate, Mapping) else None
+        for part in (content or {}).get("parts") or []:
+            text = part.get("text") if isinstance(part, Mapping) else None
+            if isinstance(text, str) and text.strip():
+                return text
+    raise GeminiWriterError("the Gemini API returned no text for a JSON-format request")
+
+
+def _json_object(response: Mapping[str, Any], model: str) -> dict[str, Any]:
+    text = _first_text(response)
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise GeminiWriterError(f"{model} did not return JSON: {text[:200]!r}") from exc
+    if not isinstance(parsed, dict):
+        raise GeminiWriterError(f"{model} returned {type(parsed).__name__}, expected a JSON object")
+    return parsed
