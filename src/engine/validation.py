@@ -17,13 +17,13 @@ from __future__ import annotations
 
 import pathlib
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import Any
 
 from pydantic import Field
 
-from engine.config import ConfigError, find_config_dir, load_yaml
+from engine.config import ConfigError, find_config_dir, load_cross_account_terms, load_yaml
 from engine.contracts import AccountId, StrictModel
 
 BANNED_PHRASES = (
@@ -77,6 +77,8 @@ class ValidationStatus(StrEnum):
 
 class FailureCode(StrEnum):
     SCHEMA_INVALID = "SCHEMA_INVALID"
+    ACCOUNT_MISMATCH = "ACCOUNT_MISMATCH"
+    CROSS_ACCOUNT_TERM = "CROSS_ACCOUNT_TERM"
     MISSING_FIELD = "MISSING_FIELD"
     EMPTY_FIELD = "EMPTY_FIELD"
     WORDS_BELOW_MIN = "WORDS_BELOW_MIN"
@@ -127,6 +129,13 @@ class ValidationReport(StrictModel):
     metrics: dict[str, float | int | str | bool] = Field(default_factory=dict)
 
 
+class CrossAccountLeak(StrictModel):
+    """A term that belongs to the other account's DNA, with the rule it violates."""
+
+    term: str = Field(min_length=1, max_length=120)
+    rule: str = Field(min_length=1, max_length=400)
+
+
 def words(text: str) -> int:
     return len(_WORD_RE.findall(text))
 
@@ -161,6 +170,32 @@ def _issue(code: FailureCode, field: str | None, expected: str, actual: str, hin
     return ValidationIssue(code=code, field=field, expected=expected, actual=actual, repair_hint=hint)
 
 
+def _phrase_present(text: str, phrase: str) -> bool:
+    """Whole-word/phrase match, so 'storybook' never fires inside another word."""
+    return re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", text, re.IGNORECASE) is not None
+
+
+def load_account_leaks(
+    account_id: AccountId | str,
+    config_dir: str | pathlib.Path | None = None,
+) -> list[CrossAccountLeak]:
+    """Every forbidden term declared by the account's DNA, ready for validate_script."""
+    account = AccountId(str(account_id))
+    return [
+        CrossAccountLeak(term=str(entry["term"]), rule=str(entry["rule"]))
+        for entry in load_cross_account_terms(account.value, config_dir)
+    ]
+
+
+def detect_cross_account_leaks(
+    text: str,
+    account_id: AccountId | str,
+    config_dir: str | pathlib.Path | None = None,
+) -> list[CrossAccountLeak]:
+    """Return the forbidden terms of this account's DNA that appear in the text."""
+    return [leak for leak in load_account_leaks(account_id, config_dir) if _phrase_present(text, leak.term)]
+
+
 def _lookup(obj: Mapping[str, Any], script_obj: Mapping[str, Any], field: str) -> Any:
     if field in script_obj:
         return script_obj.get(field)
@@ -172,8 +207,13 @@ def validate_script(
     spec: ScriptConstraints,
     *,
     script_field: str | None = None,
+    forbidden_terms: Sequence[CrossAccountLeak] | None = None,
 ) -> ValidationReport:
-    """Validate one script object against measurable contracts (layers 1-3)."""
+    """Validate one script object against measurable contracts (layers 1-3).
+
+    `forbidden_terms` carries the account's cross-account vocabulary (see
+    load_account_leaks); when supplied, narration is checked against it.
+    """
     if not isinstance(obj, Mapping):
         issue = _issue(
             FailureCode.SCHEMA_INVALID,
@@ -190,7 +230,35 @@ def validate_script(
         script_obj = nested if isinstance(nested, Mapping) else {}
 
     issues: list[ValidationIssue] = []
-    metrics: dict[str, float | int | str | bool] = {}
+    metrics: dict[str, float | int | str | bool] = {"account": spec.account.value}
+
+    declared_account = obj.get("account", script_obj.get("account"))
+    if declared_account is not None:
+        try:
+            declared = AccountId(str(declared_account))
+        except ValueError:
+            issues.append(
+                _issue(
+                    FailureCode.ACCOUNT_MISMATCH,
+                    "account",
+                    "one of " + ", ".join(account.value for account in AccountId),
+                    f"unknown account {declared_account!r}",
+                    "Emit the account id exactly as declared in config/accounts.",
+                )
+            )
+        else:
+            metrics["declared_account"] = declared.value
+            if declared != spec.account:
+                issues.append(
+                    _issue(
+                        FailureCode.ACCOUNT_MISMATCH,
+                        "account",
+                        spec.account.value,
+                        declared.value,
+                        f"This script declares {declared.value} but is validated against "
+                        f"{spec.account.value} constraints; regenerate it for the correct account.",
+                    )
+                )
 
     for field in spec.required_fields:
         value = _lookup(obj, script_obj, field)
@@ -283,6 +351,20 @@ def validate_script(
                 _issue(FailureCode.BANNED_PHRASE, None, "no banned/copycat-creator phrasing",
                        f"found: '{phrase}'",
                        "Remove it; this channel never announces itself or begs for engagement.")
+            )
+
+    if forbidden_terms:
+        leaks = [leak for leak in forbidden_terms if _phrase_present(spoken, leak.term)]
+        metrics["cross_account_terms"] = len(leaks)
+        for leak in leaks:
+            issues.append(
+                _issue(
+                    FailureCode.CROSS_ACCOUNT_TERM,
+                    None,
+                    "narration free of the other account's DNA vocabulary",
+                    f"found: '{leak.term}'",
+                    f"Remove it: {spec.account.value} forbids this term ({leak.rule}).",
+                )
             )
 
     for pattern in _CLAIM_PATTERNS:

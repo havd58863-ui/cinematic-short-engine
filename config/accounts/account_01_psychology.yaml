@@ -53,3 +53,11 @@ cross_account_forbidden:
   - "No storybook world-building or recurring story characters (Account 2 territory)."
   - "No wonder/nostalgia story arc as the core engine."
   - "No warm literary-storyteller voice."
+# Concrete words that carry another account's identity. `rule` is the 1-based index
+# above, so detection can never drift away from the DNA rule it enforces.
+cross_account_terms:
+  - {term: "once upon a time", rule: 1}
+  - {term: "fairy tale", rule: 1}
+  - {term: "storybook", rule: 1}
+  - {term: "childhood nostalgia", rule: 2}
+  - {term: "warm storyteller", rule: 3}
