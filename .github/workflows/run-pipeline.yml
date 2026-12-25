@@ -28,7 +28,7 @@ on:
         default: ""
         type: string
       run_id:
-        description: "Run id (blank = gh-<account>-<mode>-<run number>)"
+        description: "Run id, a-z 0-9 and '-' only (blank = gh-<account>-<mode>-<run number>, with _ turned into -)"
         required: false
         default: ""
         type: string
@@ -78,10 +78,18 @@ jobs:
             5|6|7|8) ;;
             *) echo "::error::duration must be 5, 6, 7 or 8 seconds"; exit 1 ;;
           esac
-          run_id="${INPUT_RUN_ID:-gh-${INPUT_ACCOUNT}-${INPUT_MODE}-${GITHUB_RUN_NUMBER}}"
+          account_slug="${INPUT_ACCOUNT//_/-}"
+          run_id="${INPUT_RUN_ID:-gh-${account_slug}-${INPUT_MODE}-${GITHUB_RUN_NUMBER}}"
           case "$run_id" in
-            *[!a-z0-9-]*) echo "::error::run_id may only use a-z, 0-9 and '-'"; exit 1 ;;
+            ""|*[!a-z0-9-]*|[!a-z0-9]*)
+              echo "::error::run_id must start with a letter or digit and may only use a-z, 0-9 and '-'"
+              exit 1
+              ;;
           esac
+          if [ "${#run_id}" -lt 4 ]; then
+            echo "::error::run_id must be at least 4 characters"
+            exit 1
+          fi
           echo "RUN_ID=$run_id" >> "$GITHUB_ENV"
           echo "RUN_DIR=runs/$run_id" >> "$GITHUB_ENV"
 
@@ -189,12 +197,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: run-${{ env.RUN_ID }}
+          # env.RUN_DIR is empty when the resolve step itself failed, and an empty
+          # prefix would upload "/run_manifest.json" from the filesystem root.
+          name: run-${{ env.RUN_ID || 'manual-run' }}
           path: |
-            ${{ env.RUN_DIR }}/run_manifest.json
-            ${{ env.RUN_DIR }}/events.jsonl
-            ${{ env.RUN_DIR }}/status.json
-            ${{ env.RUN_DIR }}/quality.json
+            ${{ env.RUN_DIR || 'runs/manual-run' }}/run_manifest.json
+            ${{ env.RUN_DIR || 'runs/manual-run' }}/events.jsonl
+            ${{ env.RUN_DIR || 'runs/manual-run' }}/status.json
+            ${{ env.RUN_DIR || 'runs/manual-run' }}/quality.json
             ${{ runner.temp }}/pipeline.log
           if-no-files-found: warn
           retention-days: 14
