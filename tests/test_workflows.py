@@ -84,7 +84,7 @@ def test_every_requested_input_exists_with_a_safe_default(workflow: dict) -> Non
     assert inputs["upscaler"]["options"] == ["auto", "realesrgan", "ffmpeg", "none"]
     assert inputs["allow_fallback"]["default"] is False
     assert inputs["no_references"]["default"] is False
-    assert inputs["script_mode"]["options"] == ["stub", "ollama", "file"]
+    assert inputs["script_mode"]["options"] == ["stub", "gemini", "ollama", "file"]
     assert inputs["script_mode"]["default"] == "stub"
     assert inputs["script_file"]["default"] == ""
 
@@ -286,3 +286,37 @@ def test_the_resolve_step_exports_the_script_mode(
     resolved = _resolved(tmp_path / "github_env")
     assert resolved["SCRIPT_MODE"] == "file"
     assert resolved["SCRIPT_FILE"] == "config/scripts/psychology.json"
+
+
+def test_the_resolve_step_accepts_the_gemini_writer(
+    workflow: dict, tmp_path: pathlib.Path
+) -> None:
+    result = _resolve(
+        workflow,
+        tmp_path,
+        account=ACCOUNTS[0],
+        mode="live",
+        duration="6",
+        run_id="",
+        script_mode="gemini",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert _resolved(tmp_path / "github_env")["SCRIPT_MODE"] == "gemini"
+
+
+def test_the_resolve_step_refuses_an_unknown_writer(
+    workflow: dict, tmp_path: pathlib.Path
+) -> None:
+    result = _resolve(
+        workflow,
+        tmp_path,
+        account=ACCOUNTS[0],
+        mode="live",
+        duration="6",
+        run_id="",
+        script_mode="gpt",
+    )
+
+    assert result.returncode == 1
+    assert "script_mode must be stub, gemini, ollama or file" in result.stdout + result.stderr

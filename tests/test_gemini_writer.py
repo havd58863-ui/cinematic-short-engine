@@ -1,0 +1,272 @@
+"""The Gemini writer: model order, quota fallback, key handling and call spacing."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+
+import pytest
+
+from engine.brain.gemini import (
+    FALLBACK_MODEL,
+    PRIMARY_MODEL,
+    GeminiClient,
+    GeminiWriterError,
+)
+from engine.brain.transport import TransportError
+from engine.brain.writing import ScriptWriter
+from engine.contracts import AccountId
+from engine.orchestrator import PipelineRequest, run_pipeline
+
+PSYCH = AccountId.PSYCHOLOGY
+
+
+def _reply(payload: dict | None = None, text: str | None = None) -> dict:
+    body = text if text is not None else json.dumps(payload or _script())
+    return {"candidates": [{"content": {"parts": [{"text": body}]}}]}
+
+
+def _script() -> dict:
+    from engine.brain.stub import StubScriptClient
+
+    return StubScriptClient(account=PSYCH).script()
+
+
+def _client(stub, environ=None, **kwargs) -> GeminiClient:
+    return GeminiClient(
+        transport=stub,
+        environ={"GEMINI_API_KEY": "env-only-key"} if environ is None else environ,
+        sleep=kwargs.pop("sleep", lambda seconds: None),
+        clock=kwargs.pop("clock", lambda: 0.0),
+        **kwargs,
+    )
+
+
+def test_the_primary_model_answers_and_the_key_stays_in_a_header(stub_transport) -> None:
+    stub = stub_transport([_reply()])
+    client = _client(stub)
+
+    reply = client.generate_json("write the script")
+
+    assert reply.model == PRIMARY_MODEL
+    assert reply.attempts == 1
+    assert reply.fallback_reason is None
+    assert reply.payload == _script()
+    assert stub.calls[0]["url"].endswith(f"/{PRIMARY_MODEL}:generateContent")
+    assert "key=" not in stub.calls[0]["url"]
+    assert stub.calls[0]["headers"]["x-goog-api-key"] == "env-only-key"
+    assert stub.calls[0]["payload"]["generationConfig"]["responseMimeType"] == "application/json"
+    assert client.telemetry == {
+        "answered_model": PRIMARY_MODEL,
+        "api_attempts": 1,
+        "fallback_reason": None,
+    }
+
+
+@pytest.mark.parametrize("status", [429, 500, 503])
+def test_a_quota_or_server_error_falls_back_to_the_smaller_model(
+    stub_transport, status: int
+) -> None:
+    stub = stub_transport([TransportError(f"HTTP {status}", status=status), _reply()])
+    client = _client(stub)
+
+    reply = client.generate_json("write the script")
+
+    assert reply.model == FALLBACK_MODEL
+    assert reply.attempts == 2
+    assert str(status) in reply.fallback_reason
+    assert [call["url"].rsplit("/", 1)[-1].split(":")[0] for call in stub.calls] == [
+        PRIMARY_MODEL,
+        FALLBACK_MODEL,
+    ]
+    assert client.telemetry["answered_model"] == FALLBACK_MODEL
+    assert client.telemetry["api_attempts"] == 2
+
+
+@pytest.mark.parametrize("status", [400, 403])
+def test_a_bad_request_or_bad_key_stops_at_the_first_model(stub_transport, status: int) -> None:
+    stub = stub_transport([TransportError(f"HTTP {status}", status=status)])
+    client = _client(stub)
+
+    with pytest.raises(GeminiWriterError, match=str(status)):
+        client.generate_json("write the script")
+
+    assert len(stub.calls) == 1
+    assert client.telemetry == {}
+
+
+def test_a_second_quota_error_names_both_models(stub_transport) -> None:
+    stub = stub_transport(
+        [
+            TransportError("HTTP 429", status=429),
+            TransportError("HTTP 503", status=503),
+        ]
+    )
+
+    with pytest.raises(GeminiWriterError) as caught:
+        _client(stub).generate_json("write the script")
+
+    message = str(caught.value)
+    assert PRIMARY_MODEL in message and FALLBACK_MODEL in message
+    assert "429" in message and "503" in message
+
+
+def test_a_missing_key_stops_before_any_request(stub_transport) -> None:
+    stub = stub_transport([])
+
+    with pytest.raises(GeminiWriterError, match="GEMINI_API_KEY"):
+        _client(stub, environ={}).generate_json("write the script")
+
+    assert stub.calls == []
+
+
+def test_the_google_key_is_accepted_as_the_fallback_name(stub_transport) -> None:
+    stub = stub_transport([_reply()])
+
+    reply = _client(stub, environ={"GOOGLE_API_KEY": "google-key"}).generate_json("write")
+
+    assert reply.model == PRIMARY_MODEL
+    assert stub.calls[0]["headers"]["x-goog-api-key"] == "google-key"
+
+
+def test_a_blank_key_is_not_a_key(stub_transport) -> None:
+    with pytest.raises(GeminiWriterError, match="GEMINI_API_KEY"):
+        _client(stub_transport([]), environ={"GEMINI_API_KEY": "   "}).generate_json("write")
+
+
+def test_an_empty_prompt_never_reaches_the_api(stub_transport) -> None:
+    stub = stub_transport([])
+
+    with pytest.raises(GeminiWriterError, match="empty prompt"):
+        _client(stub).generate_json("  ")
+
+    assert stub.calls == []
+
+
+@pytest.mark.parametrize("body", ["not json", "[1, 2]"])
+def test_a_reply_outside_json_is_refused(stub_transport, body: str) -> None:
+    with pytest.raises(GeminiWriterError, match="JSON"):
+        _client(stub_transport([_reply(text=body)])).generate_json("write")
+
+
+def test_a_reply_without_text_is_refused(stub_transport) -> None:
+    with pytest.raises(GeminiWriterError, match="no text"):
+        _client(stub_transport([{"candidates": []}])).generate_json("write")
+
+
+def test_a_repair_waits_out_the_free_tier_window(stub_transport) -> None:
+    slept: list[float] = []
+    now = {"seconds": 0.0}
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        now["seconds"] += seconds
+
+    stub = stub_transport([_reply(), _reply()])
+    client = _client(stub, sleep=sleep, clock=lambda: now["seconds"], backoff_seconds=12.0)
+
+    client.generate_json("first draft")
+    client.generate_json("repair")
+
+    assert slept == [12.0]
+    assert len(stub.calls) == 2
+
+
+def test_a_slow_caller_does_not_wait_twice(stub_transport) -> None:
+    slept: list[float] = []
+    now = {"seconds": 0.0}
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        now["seconds"] += seconds
+
+    client = _client(
+        stub_transport([_reply(), _reply()]),
+        sleep=sleep,
+        clock=lambda: now["seconds"],
+        backoff_seconds=12.0,
+    )
+
+    client.generate_json("first draft")
+    now["seconds"] += 30.0
+    client.generate_json("repair")
+
+    assert slept == []
+
+
+def test_the_script_writer_accepts_the_gemini_reply(stub_transport) -> None:
+    draft = ScriptWriter(_client(stub_transport([_reply()])), account=PSYCH).write(
+        "Why waiting for certainty quietly becomes the decision."
+    )
+
+    assert draft.attempts == 1
+    assert draft.script == _script()
+
+
+def test_a_bad_gemini_draft_is_repaired_not_accepted(stub_transport) -> None:
+    broken = _script() | {"hook": "too short."}
+
+    draft = ScriptWriter(
+        _client(stub_transport([_reply(broken), _reply()])), account=PSYCH, repair_attempts=1
+    ).write("Why waiting for certainty quietly becomes the decision.")
+
+    assert draft.attempts == 2
+
+
+def _request(tmp_path: pathlib.Path, **overrides) -> PipelineRequest:
+    values = {
+        "account": PSYCH,
+        "output_dir": tmp_path / "run",
+        "run_id": "gemini-test",
+        "duration_seconds": 5.0,
+        "preset": "ultrafast",
+    }
+    values.update(overrides)
+    return PipelineRequest(**values)
+
+
+def test_the_stage_records_which_model_answered(
+    stub_transport, tmp_path: pathlib.Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "env-only-key")
+    stub = stub_transport([TransportError("HTTP 429", status=429), _reply()])
+    client = _client(stub)
+
+    result = run_pipeline(_request(tmp_path, script_mode="gemini"), script_client=client)
+
+    assert result["ok"] is True, result.get("error")
+    metrics = json.loads((tmp_path / "run" / "run_manifest.json").read_text())["stages"][
+        "04_script"
+    ]["metrics"]
+    assert metrics["script_mode"] == "gemini"
+    assert metrics["writer"] == PRIMARY_MODEL
+    assert metrics["answered_model"] == FALLBACK_MODEL
+    assert metrics["api_attempts"] == 2
+    assert "429" in metrics["fallback_reason"]
+
+
+def test_a_writer_without_telemetry_records_only_the_mode(
+    tmp_path: pathlib.Path,
+) -> None:
+    result = run_pipeline(_request(tmp_path, script_mode="stub"))
+
+    assert result["ok"] is True, result.get("error")
+    metrics = json.loads((tmp_path / "run" / "run_manifest.json").read_text())["stages"][
+        "04_script"
+    ]["metrics"]
+    assert metrics["script_mode"] == "stub"
+    assert metrics["writer"] == "stub"
+    assert "answered_model" not in metrics
+
+
+def test_a_missing_key_fails_the_stage_with_a_clear_message(
+    tmp_path: pathlib.Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    result = run_pipeline(_request(tmp_path, script_mode="gemini"), script_client=GeminiClient())
+
+    assert result["ok"] is False
+    assert "GEMINI_API_KEY" in result["error"]
+    assert "no request was sent" in result["error"]

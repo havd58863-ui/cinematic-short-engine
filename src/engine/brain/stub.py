@@ -12,7 +12,7 @@ import json
 import pathlib
 from typing import Any
 
-from engine.brain.ollama import OllamaReply
+from engine.brain.reply import ScriptReply
 from engine.contracts import AccountId
 from engine.validation import load_script_constraints
 
@@ -57,9 +57,9 @@ class StubScriptClient:
                 )
         return script
 
-    def generate_json(self, prompt: str, *, seed: int = 0) -> OllamaReply:
+    def generate_json(self, prompt: str, *, seed: int = 0) -> ScriptReply:
         self.calls.append(prompt)
-        return OllamaReply(model=self.model, payload=self.script(), attempts=1)
+        return ScriptReply(model=self.model, payload=self.script(), attempts=1)
 
 
 class PreparedScriptClient:
@@ -74,9 +74,9 @@ class PreparedScriptClient:
         self.model = "prepared"
         self.calls: list[str] = []
 
-    def generate_json(self, prompt: str, *, seed: int = 0) -> OllamaReply:
+    def generate_json(self, prompt: str, *, seed: int = 0) -> ScriptReply:
         self.calls.append(prompt)
-        return OllamaReply(
+        return ScriptReply(
             model=self.model,
             payload=json.loads(self.path.read_text(encoding="utf-8")),
             attempts=1,

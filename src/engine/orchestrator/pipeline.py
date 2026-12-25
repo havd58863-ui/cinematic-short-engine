@@ -12,7 +12,9 @@ stops the run with its written reason.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +34,7 @@ from engine.approvals import (
 )
 from engine.audio.mastering import master_audio
 from engine.audio.providers import SynthesisResult, VoiceError, VoiceRequest, VoiceSynthesizer
+from engine.brain.gemini import API_KEY_ENVS, GeminiClient, GeminiWriterError
 from engine.brain.ollama import OllamaClient, OllamaError
 from engine.brain.stub import PreparedScriptClient, StubScriptClient
 from engine.brain.writing import ScriptWriter, WritingFailed, script_text
@@ -137,9 +140,9 @@ class PipelineRequest(StrictModel):
     )
     references: bool = True
     upscaler: str = Field(default="auto", pattern="^(auto|realesrgan|ffmpeg|none)$")
-    # auto: stub when offline, Ollama when live. stub/file let a live run skip Ollama,
-    # which no GitHub Actions runner hosts, while every other stage stays live.
-    script_mode: str = Field(default="auto", pattern="^(auto|ollama|stub|file)$")
+    # auto: stub offline; live prefers Gemini and uses Ollama only when OLLAMA_BASE_URL is
+    # set. gemini/stub/file let a live run skip Ollama, which no Actions runner hosts.
+    script_mode: str = Field(default="auto", pattern="^(auto|gemini|ollama|stub|file)$")
     script_file: str | None = None
     resume: bool = True
     preset: str = Field(default="veryfast", min_length=1, max_length=20)
@@ -186,13 +189,30 @@ def _sanitize(text: str, limit: int = 180) -> str:
     return cleaned[:limit] or "The line continues without words."
 
 
+def _gemini_key_available() -> bool:
+    return any(str(os.environ.get(name) or "").strip() for name in API_KEY_ENVS)
+
+
 def build_script_client(request: PipelineRequest) -> Any:
-    """Prepared file, deterministic stub, or the local Ollama server."""
-    if request.script_mode == "file":
+    """Prepared file, deterministic stub, Gemini, or the local Ollama server.
+
+    `auto` keeps a local run on the stub and, live, prefers the Gemini key when one is
+    present; Ollama becomes the writer only when OLLAMA_BASE_URL was set deliberately.
+    """
+    mode = request.script_mode
+    if mode == "file":
         return PreparedScriptClient(request.script_file)
-    if request.script_mode == "stub" or (request.script_mode == "auto" and request.offline):
+    if mode == "gemini":
+        return GeminiClient()
+    if mode == "ollama":
+        return OllamaClient()
+    if mode == "stub" or request.offline:
         return StubScriptClient(account=request.account)
-    return OllamaClient()
+    if _gemini_key_available():
+        return GeminiClient()
+    if os.environ.get("OLLAMA_BASE_URL"):
+        return OllamaClient()
+    return GeminiClient()
 
 
 def build_references_provider(request: PipelineRequest) -> ReferenceProvider:
@@ -212,30 +232,42 @@ def _beat_fields(account: AccountId) -> list[str]:
     return list(dict.fromkeys(picks))
 
 
+def _writer_metrics(ctx: PipelineContext) -> dict[str, Any]:
+    """The mode, the writer, and whatever the provider reported about the call it made."""
+    metrics: dict[str, Any] = {
+        "script_mode": ctx.request.script_mode,
+        "writer": getattr(ctx.script_client, "model", "unknown"),
+    }
+    telemetry = getattr(ctx.script_client, "telemetry", None)
+    if isinstance(telemetry, Mapping):
+        metrics.update({key: value for key, value in telemetry.items() if value is not None})
+    return metrics
+
+
 def _stage_script(ctx: PipelineContext) -> StageOutcome:
     stage = StageName.SCRIPT
     try:
         draft = ScriptWriter(ctx.script_client, account=ctx.request.account).write(ctx.request.brief)
-    except (WritingFailed, OllamaError) as exc:
+    except (WritingFailed, OllamaError, GeminiWriterError) as exc:
         hint = (
-            ""
-            if ctx.request.script_mode in ("stub", "file")
-            else " (no Ollama server? use --script-mode stub, or --script-mode file --script-file <path>)"
+            " (no Ollama server? use --script-mode stub, or --script-mode file --script-file <path>)"
+            if ctx.request.script_mode in ("auto", "ollama")
+            else ""
         )
         return _failed(stage, f"writing failed: {exc}{hint}")
     _write_json(ctx.output / SCRIPT_NAME, draft.script)
+    metrics = {
+        "attempts": draft.attempts,
+        "script_words": len(script_text(draft.script).split()),
+        "seconds": draft.elapsed_seconds,
+        **_writer_metrics(ctx),
+    }
     return StageOutcome(
         result=StageResult(
             stage=stage,
             status=StageStatus.COMPLETED,
             artifacts=[SCRIPT_NAME],
-            metrics={
-                "attempts": draft.attempts,
-                "script_words": len(script_text(draft.script).split()),
-                "seconds": draft.elapsed_seconds,
-                "script_mode": ctx.request.script_mode,
-                "writer": getattr(ctx.script_client, "model", "unknown"),
-            },
+            metrics=metrics,
         ),
         artifacts=[SCRIPT_NAME],
     )

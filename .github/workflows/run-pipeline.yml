@@ -49,11 +49,11 @@ on:
         type: choice
         options: [auto, realesrgan, ffmpeg, none]
       script_mode:
-        description: "Script stage writer (no Ollama server runs on a GitHub runner, so stub is the safe default)"
+        description: "Script stage writer (gemini needs GEMINI_API_KEY; no Ollama server runs on a runner)"
         required: true
         default: stub
         type: choice
-        options: [stub, ollama, file]
+        options: [stub, gemini, ollama, file]
       script_file:
         description: "Script JSON to replay, path inside the image (only with script_mode=file)"
         required: false
@@ -104,14 +104,14 @@ jobs:
             exit 1
           fi
           case "$INPUT_SCRIPT_MODE" in
-            stub|ollama) ;;
+            stub|gemini|ollama) ;;
             file)
               if [ -z "$INPUT_SCRIPT_FILE" ]; then
                 echo "::error::script_mode=file needs a script_file path"
                 exit 1
               fi
               ;;
-            *) echo "::error::script_mode must be stub, ollama or file"; exit 1 ;;
+            *) echo "::error::script_mode must be stub, gemini, ollama or file"; exit 1 ;;
           esac
           echo "RUN_ID=$run_id" >> "$GITHUB_ENV"
           echo "RUN_DIR=runs/$run_id" >> "$GITHUB_ENV"

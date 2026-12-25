@@ -14,23 +14,15 @@ import pathlib
 from collections.abc import Mapping
 from typing import Any
 
-from pydantic import Field
-
+from engine.brain.reply import ScriptReply
 from engine.brain.transport import Transport, TransportError, UrllibTransport
 from engine.config import load_models_config
-from engine.contracts import StrictModel
 
 DEFAULT_BASE_URL = "http://127.0.0.1:11434"
 
 
 class OllamaError(RuntimeError):
     """Ollama was unreachable, out of retries, or answered outside the contract."""
-
-
-class OllamaReply(StrictModel):
-    model: str
-    payload: dict[str, Any]
-    attempts: int = Field(ge=1)
 
 
 class OllamaClient:
@@ -74,7 +66,7 @@ class OllamaClient:
     def attempts_allowed(self) -> int:
         return self._attempts_allowed
 
-    def generate_json(self, prompt: str, *, seed: int = 0) -> OllamaReply:
+    def generate_json(self, prompt: str, *, seed: int = 0) -> ScriptReply:
         if not prompt.strip():
             raise OllamaError("Refusing to send an empty prompt")
         generation = self._config["generation"]
@@ -93,7 +85,7 @@ class OllamaClient:
             except TransportError as exc:
                 last_error = exc
                 continue
-            return OllamaReply(
+            return ScriptReply(
                 model=self._verify_model(response),
                 payload=self._json_payload(response),
                 attempts=attempt,
