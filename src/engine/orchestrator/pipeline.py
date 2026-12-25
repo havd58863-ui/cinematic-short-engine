@@ -65,6 +65,7 @@ from engine.validation import load_script_constraints
 from engine.visuals.checks import check_shot
 from engine.visuals.references import (
     REFERENCES_NAME,
+    CloudflareReferenceProvider,
     ReferenceError,
     ReferenceImage,
     ReferenceProvider,
@@ -168,6 +169,13 @@ def _write_json(path: pathlib.Path, payload: Any) -> None:
 def _sanitize(text: str, limit: int = 180) -> str:
     cleaned = " ".join(str(text).replace("{", " ").replace("}", " ").replace("\\", " ").split())
     return cleaned[:limit] or "The line continues without words."
+
+
+def build_references_provider(request: PipelineRequest) -> ReferenceProvider:
+    """Live runs draw references from Workers AI; local runs stay on the stub."""
+    if request.offline:
+        return StubReferenceProvider()
+    return CloudflareReferenceProvider()
 
 
 def _failed(stage: StageName, error: str) -> StageOutcome:
@@ -587,7 +595,7 @@ def run_pipeline(
     if approvals is None:
         approvals = _build_approvals(request)
     if references_provider is None:
-        references_provider = StubReferenceProvider()
+        references_provider = build_references_provider(request)
     if upscaler is None:
         upscaler = build_upscaler(request.upscaler)
 

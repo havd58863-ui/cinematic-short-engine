@@ -447,6 +447,7 @@ def validate_configuration(config_dir: str | pathlib.Path | None = None) -> dict
     quality = load_quality_gates_config(root)
     models = load_models_config(root)
     reactor = load_reactor_config(root)
+    references = load_references_config(root)
     technical = quality["technical"]
 
     return {
@@ -457,7 +458,9 @@ def validate_configuration(config_dir: str | pathlib.Path | None = None) -> dict
             "voices": voices["schema_version"],
             "quality_gates": quality["schema_version"],
             "reactor": reactor["schema_version"],
+            "references": references["schema_version"],
         },
+        "references": {"default_model": references["cloudflare"]["default_model"]},
         "reactor": {
             "default_model": reactor["default_model"],
             "cost_per_minute_usd": reactor["models"][reactor["default_model"]][
@@ -591,4 +594,63 @@ def load_reactor_config(config_dir: str | pathlib.Path | None = None) -> dict[st
             "close_reason": close_reason,
         },
         "budget": {"max_usd_per_shot": max_usd},
+    }
+
+
+CLOUDFLARE_MODEL_PREFIX = "@cf/"
+
+
+def load_references_config(config_dir: str | pathlib.Path | None = None) -> dict[str, Any]:
+    """Load the live reference-image policy: Cloudflare model list and env names.
+
+    Keys are never read here: the provider resolves them from the environment at
+    call time, so a config file can be copied around without carrying secrets.
+    """
+    root = find_config_dir(config_dir)
+    path = root / "references.yaml"
+    document = load_yaml(path)
+    version = _check_schema_version(path, document)
+
+    cloudflare = _mapping(document.get("cloudflare"), "references.yaml#cloudflare")
+    base_url = _text(cloudflare.get("base_url"), "references.yaml#cloudflare.base_url").rstrip("/")
+    account_env = _text(cloudflare.get("account_env"), "references.yaml#cloudflare.account_env")
+    token_env = _text(cloudflare.get("token_env"), "references.yaml#cloudflare.token_env")
+
+    raw_models = _mapping(cloudflare.get("models"), "references.yaml#cloudflare.models")
+    if not raw_models:
+        raise ConfigError("references.yaml#cloudflare.models must list at least one model")
+    models: dict[str, dict[str, Any]] = {}
+    for slug, raw in raw_models.items():
+        label = f"references.yaml#cloudflare.models.{slug}"
+        if not isinstance(slug, str) or not slug.startswith(CLOUDFLARE_MODEL_PREFIX):
+            raise ConfigError(f"{label}: a Cloudflare model id must start with {CLOUDFLARE_MODEL_PREFIX}")
+        entry = _mapping(raw or {}, label)
+        steps = entry.get("steps")
+        if steps is not None and (
+            isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= 8
+        ):
+            raise ConfigError(f"{label}.steps must be an integer within 1..8, or null")
+        models[slug] = {"steps": steps}
+
+    default_model = _text(cloudflare.get("default_model"), "references.yaml#cloudflare.default_model")
+    if default_model not in models:
+        raise ConfigError(
+            f"references.yaml#cloudflare.default_model {default_model!r} is not in the model list"
+        )
+    timeout = _number(
+        cloudflare.get("timeout_seconds"), "references.yaml#cloudflare.timeout_seconds"
+    )
+    if not 0 < timeout <= 600:
+        raise ConfigError("references.yaml#cloudflare.timeout_seconds must be within (0, 600]")
+
+    return {
+        "schema_version": version,
+        "cloudflare": {
+            "base_url": base_url,
+            "account_env": account_env,
+            "token_env": token_env,
+            "default_model": default_model,
+            "models": models,
+            "timeout_seconds": timeout,
+        },
     }

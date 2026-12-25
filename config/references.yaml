@@ -1,0 +1,20 @@
+schema_version: 1
+# Live reference images come from Cloudflare Workers AI, whose REST endpoint is
+# https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}
+# (verified against developers.cloudflare.com on 2026-12-25). Keys are read from
+# the environment only: CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN.
+cloudflare:
+  base_url: https://api.cloudflare.com/client/v4
+  account_env: CLOUDFLARE_ACCOUNT_ID
+  token_env: CLOUDFLARE_API_TOKEN
+  # Cheapest tier first; the default must be one of the models listed below.
+  default_model: "@cf/black-forest-labs/flux-2-klein-4b"
+  models:
+    "@cf/black-forest-labs/flux-2-klein-4b":
+      steps: null
+    "@cf/black-forest-labs/flux-2-klein-9b":
+      steps: null
+    "@cf/black-forest-labs/flux-1-schnell":
+      # flux-1-schnell documents prompt, seed and steps (1..8, default 4).
+      steps: 4
+  timeout_seconds: 120

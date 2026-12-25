@@ -5,6 +5,7 @@ from engine.orchestrator.pipeline import (
     PipelineContext,
     PipelineError,
     PipelineRequest,
+    build_references_provider,
     run_pipeline,
 )
 
@@ -13,5 +14,6 @@ __all__ = [
     "PipelineContext",
     "PipelineError",
     "PipelineRequest",
+    "build_references_provider",
     "run_pipeline",
 ]
