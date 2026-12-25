@@ -18,6 +18,16 @@ class TransportError(RuntimeError):
 
 
 class Transport(Protocol):
+    def request_json(
+        self,
+        method: str,
+        url: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        timeout: float,
+        headers: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]: ...
+
     def post_json(
         self,
         url: str,
@@ -37,21 +47,37 @@ class UrllibTransport:
         timeout: float,
         headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
+        return self.request_json("POST", url, payload, timeout=timeout, headers=headers)
+
+    def request_json(
+        self,
+        method: str,
+        url: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        timeout: float,
+        headers: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        body = None if payload is None else json.dumps(payload).encode("utf-8")
         request = urllib.request.Request(
             url,
-            data=json.dumps(payload).encode("utf-8"),
-            method="POST",
+            data=body,
+            method=method,
             headers={"Content-Type": "application/json", **(headers or {})},
         )
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 raw = response.read().decode("utf-8")
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise TransportError(f"POST {url} failed: {exc}") from exc
+            raise TransportError(f"{method} {url} failed: {exc}") from exc
+        if not raw.strip():
+            return {}
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise TransportError(f"POST {url} returned non-JSON: {raw[:200]!r}") from exc
+            raise TransportError(f"{method} {url} returned non-JSON: {raw[:200]!r}") from exc
         if not isinstance(parsed, dict):
-            raise TransportError(f"POST {url} returned {type(parsed).__name__}, expected an object")
+            raise TransportError(
+                f"{method} {url} returned {type(parsed).__name__}, expected an object"
+            )
         return parsed

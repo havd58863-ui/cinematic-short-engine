@@ -185,8 +185,25 @@ class StubTransport:
         timeout: float,
         headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
+        return self.request_json("POST", url, payload, timeout=timeout, headers=headers)
+
+    def request_json(
+        self,
+        method: str,
+        url: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        timeout: float,
+        headers: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
         self.calls.append(
-            {"url": url, "payload": payload, "timeout": timeout, "headers": headers}
+            {
+                "method": method,
+                "url": url,
+                "payload": payload,
+                "timeout": timeout,
+                "headers": headers,
+            }
         )
         if not self._responses:
             raise AssertionError("StubTransport ran out of queued responses")

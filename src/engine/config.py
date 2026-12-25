@@ -446,6 +446,7 @@ def validate_configuration(config_dir: str | pathlib.Path | None = None) -> dict
 
     quality = load_quality_gates_config(root)
     models = load_models_config(root)
+    reactor = load_reactor_config(root)
     technical = quality["technical"]
 
     return {
@@ -455,6 +456,14 @@ def validate_configuration(config_dir: str | pathlib.Path | None = None) -> dict
             "models": models["schema_version"],
             "voices": voices["schema_version"],
             "quality_gates": quality["schema_version"],
+            "reactor": reactor["schema_version"],
+        },
+        "reactor": {
+            "default_model": reactor["default_model"],
+            "cost_per_minute_usd": reactor["models"][reactor["default_model"]][
+                "cost_per_minute_usd"
+            ],
+            "max_usd_per_shot": reactor["budget"]["max_usd_per_shot"],
         },
         "accounts": {
             account_id: {
@@ -466,4 +475,120 @@ def validate_configuration(config_dir: str | pathlib.Path | None = None) -> dict
         },
         "technical_master": {"resolution": technical["resolution"], "fps": technical["fps"]},
         "writer_model": models["selected"]["writer"],
+    }
+
+
+REFERENCE_MODES = ("none", "image_b64")
+
+
+def load_reactor_config(config_dir: str | pathlib.Path | None = None) -> dict[str, Any]:
+    """Load the Reactor economy policy: cheapest model first, one session per shot.
+
+    The guard rails here are the money guard: a default model that is one of the
+    cheapest, a single-session token, and a hard per-session second cap. Reactor
+    bills per GPU-second, so a policy that could hold a session open is refused.
+    """
+    root = find_config_dir(config_dir)
+    path = root / "reactor.yaml"
+    document = load_yaml(path)
+    version = _check_schema_version(path, document)
+
+    api = _mapping(document.get("api"), "reactor.yaml#api")
+    base_url = _text(api.get("base_url"), "reactor.yaml#api.base_url").rstrip("/")
+    tokens_path = _text(api.get("tokens_path"), "reactor.yaml#api.tokens_path")
+    sessions_path = _text(api.get("sessions_path"), "reactor.yaml#api.sessions_path")
+    api_version = str(api.get("api_version") or "")
+
+    video = _mapping(document.get("video"), "reactor.yaml#video")
+    economy = _mapping(video.get("economy"), "reactor.yaml#video.economy")
+    if not economy:
+        raise ConfigError("reactor.yaml#video.economy must list at least one model")
+
+    models: dict[str, dict[str, Any]] = {}
+    for slug, raw in economy.items():
+        label = f"reactor.yaml#video.economy.{slug}"
+        if not isinstance(slug, str) or "/" not in slug:
+            raise ConfigError(f"{label}: a model slug must look like owner/name")
+        entry = _mapping(raw, label)
+        cost = _number(entry.get("cost_per_minute_usd"), f"{label}.cost_per_minute_usd")
+        if cost <= 0:
+            raise ConfigError(f"{label}.cost_per_minute_usd must be positive")
+        references = entry.get("references", "none")
+        if references not in REFERENCE_MODES:
+            raise ConfigError(f"{label}.references must be one of {', '.join(REFERENCE_MODES)}")
+        models[slug] = {
+            "cost_per_minute_usd": cost,
+            "references": references,
+            "prompt_command": _text(entry.get("prompt_command"), f"{label}.prompt_command"),
+            "start_command": _text(entry.get("start_command"), f"{label}.start_command"),
+        }
+
+    default_model = _text(video.get("default_model"), "reactor.yaml#video.default_model")
+    if default_model not in models:
+        raise ConfigError(
+            f"reactor.yaml#video.default_model {default_model!r} is not in video.economy"
+        )
+    cheapest = min(entry["cost_per_minute_usd"] for entry in models.values())
+    if models[default_model]["cost_per_minute_usd"] > cheapest:
+        raise ConfigError(
+            f"reactor.yaml#video.default_model {default_model!r} costs more than the cheapest "
+            "hosted model; the default must stay on the cheapest tier"
+        )
+
+    reference_model = _text(video.get("reference_model"), "reactor.yaml#video.reference_model")
+    if reference_model not in models:
+        raise ConfigError(
+            f"reactor.yaml#video.reference_model {reference_model!r} is not in video.economy"
+        )
+    if models[reference_model]["references"] == "none":
+        raise ConfigError(
+            f"reactor.yaml#video.reference_model {reference_model!r} cannot accept reference images"
+        )
+
+    session = _mapping(document.get("session"), "reactor.yaml#session")
+    max_sessions = session.get("max_sessions_per_token")
+    if isinstance(max_sessions, bool) or not isinstance(max_sessions, int) or max_sessions != 1:
+        raise ConfigError(
+            "reactor.yaml#session.max_sessions_per_token must stay 1: one token, one shot, "
+            "so no cached session can keep a GPU billing"
+        )
+    max_session_seconds = _number(
+        session.get("max_session_seconds"), "reactor.yaml#session.max_session_seconds"
+    )
+    if not 0 < max_session_seconds <= 300:
+        raise ConfigError("reactor.yaml#session.max_session_seconds must be within (0, 300]")
+    token_lifetime = _number(
+        session.get("token_lifetime_seconds"), "reactor.yaml#session.token_lifetime_seconds"
+    )
+    if token_lifetime < max_session_seconds:
+        raise ConfigError(
+            "reactor.yaml#session.token_lifetime_seconds must outlast max_session_seconds"
+        )
+    close_reason = _text(session.get("close_reason"), "reactor.yaml#session.close_reason")
+    if len(close_reason.encode("utf-8")) > 256:
+        raise ConfigError("reactor.yaml#session.close_reason must fit the 256-byte API limit")
+
+    budget = _mapping(document.get("budget"), "reactor.yaml#budget")
+    max_usd = _number(budget.get("max_usd_per_shot"), "reactor.yaml#budget.max_usd_per_shot")
+    if max_usd <= 0:
+        raise ConfigError("reactor.yaml#budget.max_usd_per_shot must be positive")
+
+    return {
+        "schema_version": version,
+        "api": {
+            "base_url": base_url,
+            "tokens_path": tokens_path,
+            "sessions_path": sessions_path,
+            "api_version": api_version,
+        },
+        "models": models,
+        "default_model": default_model,
+        "reference_model": reference_model,
+        "session": {
+            "max_sessions_per_token": max_sessions,
+            "max_session_seconds": max_session_seconds,
+            "token_lifetime_seconds": token_lifetime,
+            "close_reason": close_reason,
+        },
+        "budget": {"max_usd_per_shot": max_usd},
     }

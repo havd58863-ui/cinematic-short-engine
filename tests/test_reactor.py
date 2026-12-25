@@ -1,0 +1,397 @@
+"""Reactor economy mode: cheapest model, one pinned session, always closed."""
+
+import base64
+import pathlib
+import sys
+
+import pytest
+
+from engine.brain.transport import TransportError
+from engine.contracts import AccountId
+from engine.edit.render import run_media_command
+from engine.qa.gates import probe_media
+from engine.visuals.shots import ReactorProvider, SdkCaptureRunner, ShotError, ShotRequest
+
+API = "https://api.reactor.inc"
+PROMPT = "A phone glowing face-up in an empty room at night."
+
+
+def _request(tmp_path: pathlib.Path, *, references=(), seconds: float = 2.0) -> ShotRequest:
+    return ShotRequest(
+        account=AccountId.PSYCHOLOGY,
+        shot_id="shot_01",
+        prompt=PROMPT,
+        duration_seconds=seconds,
+        output_path=tmp_path / "shot.mp4",
+        references=list(references),
+    )
+
+
+class FakeCapture:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.calls: list[dict] = []
+        self._fail = fail
+
+    def capture(
+        self,
+        *,
+        session_id: str,
+        jwt: str,
+        model: str,
+        prompt: str,
+        prompt_command: str,
+        start_command: str,
+        references,
+        seconds: float,
+        output: pathlib.Path,
+        max_session_seconds: float,
+    ) -> None:
+        self.calls.append(
+            {
+                "session_id": session_id,
+                "jwt": jwt,
+                "model": model,
+                "prompt_command": prompt_command,
+                "start_command": start_command,
+                "prompt": prompt,
+                "references": list(references),
+                "seconds": seconds,
+                "max_session_seconds": max_session_seconds,
+            }
+        )
+        if self._fail:
+            raise ShotError("the capture exploded")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        run_media_command(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"testsrc2=s=1080x1920:r=30:d={seconds:.3f}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                str(output),
+            ]
+        )
+
+
+def _provider(stub_transport, capture=None, environ=None, **kwargs) -> ReactorProvider:
+    env = {"REACTOR_API_KEY": "rk_env_only"}
+    env.update(environ or {})
+    return ReactorProvider(
+        transport=stub_transport,
+        capture=capture or FakeCapture(),
+        environ=env,
+        **kwargs,
+    )
+
+
+def _happy_responses() -> list:
+    return [{"jwt": "jwt-1", "expires_at": 1_700_000_000}, {"session_id": "sess-1"}, {}]
+
+
+def test_the_default_model_is_on_the_cheapest_tier(stub_transport) -> None:
+    provider = _provider(stub_transport([]))
+
+    assert provider.model == "reactor/longlive-v2"
+    costs = {entry["cost_per_minute_usd"] for entry in provider.config["models"].values()}
+    assert costs == {0.102}
+    assert provider.estimate_usd(provider.model, 6.0) == pytest.approx(0.0102)
+
+
+def test_reference_shots_switch_to_the_image_model(stub_transport, tmp_path: pathlib.Path) -> None:
+    reference = tmp_path / "character.png"
+    reference.write_bytes(b"fake png")
+    provider = _provider(stub_transport(_happy_responses()))
+    capture = provider._capture
+
+    assert provider.model_for(_request(tmp_path)) == "reactor/longlive-v2"
+    assert provider.model_for(_request(tmp_path, references=[reference])) == "reactor/helios"
+
+    result = provider.generate(_request(tmp_path, references=[reference]))
+
+    assert result.model == "reactor/helios"
+    assert capture.calls[0]["model"] == "reactor/helios"
+    assert capture.calls[0]["prompt_command"] == "set_prompt"
+    assert capture.calls[0]["references"] == [reference]
+    assert result.references == [str(reference)]
+
+
+def test_a_model_outside_the_economy_list_is_refused(stub_transport) -> None:
+    with pytest.raises(ShotError, match="economy list"):
+        ReactorProvider(
+            transport=stub_transport([]),
+            environ={"REACTOR_API_KEY": "rk_env_only"},
+            model="reactor/fast-h3-omni",
+        )
+
+
+def test_the_token_pins_one_session_and_a_duration_cap(stub_transport, tmp_path: pathlib.Path) -> None:
+    stub = stub_transport(_happy_responses())
+    provider = _provider(stub)
+
+    provider.generate(_request(tmp_path))
+
+    tokens = stub.calls[0]
+    assert tokens["method"] == "POST"
+    assert tokens["url"] == f"{API}/tokens"
+    assert tokens["headers"]["Reactor-API-Key"] == "rk_env_only"
+    assert tokens["headers"]["Reactor-API-Version"] == "1"
+    detail = tokens["payload"]["authorization_details"][0]
+    assert tokens["payload"]["expires_after"] == 600
+    assert detail["resources"] == {"models": {"match": ["reactor/longlive-v2"]}}
+    assert detail["constraints"] == {"max_sessions": 1, "max_session_duration_seconds": 90}
+
+
+def test_the_session_is_created_and_ended_immediately(stub_transport, tmp_path: pathlib.Path) -> None:
+    stub = stub_transport(_happy_responses())
+    provider = _provider(stub)
+
+    result = provider.generate(_request(tmp_path))
+
+    session = stub.calls[1]
+    assert session["method"] == "POST"
+    assert session["url"] == f"{API}/sessions"
+    assert session["payload"] == {"model": {"name": "reactor/longlive-v2"}}
+    assert session["headers"]["Authorization"] == "Bearer jwt-1"
+
+    closed = stub.calls[2]
+    assert closed["method"] == "DELETE"
+    assert closed["url"] == f"{API}/sessions/sess-1"
+    assert closed["payload"] == {"reason": "cinematic-short-engine shot complete"}
+    assert result.check.ok, result.check.issues
+    assert result.estimated_usd == pytest.approx(0.0034)
+    capture = provider._capture
+    assert capture.calls[0]["jwt"] == "jwt-1"
+    assert capture.calls[0]["max_session_seconds"] == 90
+
+
+def test_the_session_is_ended_even_when_the_capture_fails(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    stub = stub_transport(_happy_responses())
+    provider = _provider(stub, capture=FakeCapture(fail=True))
+
+    with pytest.raises(ShotError, match="capture exploded"):
+        provider.generate(_request(tmp_path))
+
+    assert stub.calls[-1]["method"] == "DELETE"
+    assert stub.calls[-1]["url"] == f"{API}/sessions/sess-1"
+
+
+def test_ending_the_session_retries_without_the_reason(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    stub = stub_transport(
+        [
+            {"jwt": "jwt-1"},
+            {"session_id": "sess-1"},
+            TransportError("400 reason rejected"),
+            {},
+        ]
+    )
+    provider = _provider(stub)
+
+    provider.generate(_request(tmp_path))
+
+    deletes = [call for call in stub.calls if call["method"] == "DELETE"]
+    assert len(deletes) == 2
+    assert deletes[0]["payload"] == {"reason": "cinematic-short-engine shot complete"}
+    assert deletes[1]["payload"] is None
+
+
+def test_a_session_the_sdk_already_closed_counts_as_ended(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    stub = stub_transport(
+        [
+            {"jwt": "jwt-1"},
+            {"session_id": "sess-1"},
+            TransportError(
+                "DELETE https://api.reactor.inc/sessions/sess-1 failed: HTTP Error 404: Not Found"
+            ),
+        ]
+    )
+    provider = _provider(stub)
+
+    result = provider.generate(_request(tmp_path))
+
+    assert result.check.ok, result.check.issues
+    assert [call["method"] for call in stub.calls].count("DELETE") == 1
+
+
+def test_an_unendable_session_is_reported(stub_transport, tmp_path: pathlib.Path) -> None:
+    stub = stub_transport(
+        [
+            {"jwt": "jwt-1"},
+            {"session_id": "sess-1"},
+            TransportError("first delete failed"),
+            TransportError("second delete failed"),
+        ]
+    )
+    provider = _provider(stub)
+
+    with pytest.raises(ShotError, match="could not be ended"):
+        provider.generate(_request(tmp_path))
+
+
+def test_the_budget_guard_refuses_before_any_call(stub_transport, tmp_path: pathlib.Path) -> None:
+    stub = stub_transport([])
+    provider = _provider(stub)
+    provider._config["budget"]["max_usd_per_shot"] = 0.001
+
+    with pytest.raises(ShotError, match="per-shot ceiling"):
+        provider.generate(_request(tmp_path, seconds=2.0))
+    assert stub.calls == []
+
+
+def test_a_missing_key_is_refused_before_any_call(stub_transport, tmp_path: pathlib.Path) -> None:
+    stub = stub_transport([])
+    provider = ReactorProvider(transport=stub, capture=FakeCapture(), environ={})
+
+    with pytest.raises(ShotError, match="REACTOR_API_KEY"):
+        provider.generate(_request(tmp_path))
+    assert stub.calls == []
+
+
+def test_the_base_url_can_be_overridden_from_the_environment(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    stub = stub_transport(_happy_responses())
+    provider = _provider(stub, environ={"REACTOR_BASE_URL": "https://reactor.test/v1/"})
+
+    provider.generate(_request(tmp_path))
+
+    assert stub.calls[0]["url"] == "https://reactor.test/v1/tokens"
+    assert stub.calls[1]["url"] == "https://reactor.test/v1/sessions"
+
+
+class FakeFrame:
+    def __init__(self, payload: bytes, shape: tuple[int, int, int]) -> None:
+        self._payload = payload
+        self.shape = shape
+
+    def tobytes(self) -> bytes:
+        return self._payload
+
+
+class FakeTrack:
+    def __init__(self) -> None:
+        self.handlers = []
+
+    def on_frame(self, func):
+        self.handlers.append(func)
+        return func
+
+
+class FakeTrackList(list):
+    def with_kind(self, kind):
+        return self
+
+    def with_direction(self, direction):
+        return self
+
+    def one(self):
+        return self[0]
+
+
+class FakeReactor:
+    last: "FakeReactor | None" = None
+
+    def __init__(
+        self,
+        *,
+        model_name: str,
+        jwt: str | None = None,
+        api_key: str | None = None,
+        max_session_duration_seconds: int | None = None,
+        **_kwargs,
+    ) -> None:
+        FakeReactor.last = self
+        self.model_name = model_name
+        self.jwt = jwt
+        self.max_session_duration_seconds = max_session_duration_seconds
+        self.commands: list[tuple[str, dict]] = []
+        self.status = "connecting"
+        self.connected_session: str | None = None
+        self.closed = False
+        self.track = FakeTrack()
+        self.tracks = FakeTrackList([self.track])
+
+    async def __aenter__(self) -> "FakeReactor":
+        return self
+
+    async def __aexit__(self, *_exc) -> bool:
+        self.closed = True
+        return False
+
+    async def connect(self, *, session_id: str | None = None) -> None:
+        self.connected_session = session_id
+        self.status = "ready"
+
+    async def send_command(self, command: str, data: dict):
+        self.commands.append((command, data))
+        if command == "start":
+            pixel = bytes([30, 120, 200]) * (48 * 28)
+            for _ in range(6):
+                for handler in self.track.handlers:
+                    handler(FakeFrame(pixel, (28, 48, 3)))
+
+
+def test_the_sdk_runner_adopts_the_session_and_encodes_frames(tmp_path: pathlib.Path) -> None:
+    reference = tmp_path / "character.png"
+    reference.write_bytes(b"png-bytes")
+    output = tmp_path / "shot.mp4"
+    runner = SdkCaptureRunner(reactor_class=FakeReactor, fps=30, grace_seconds=5.0)
+
+    runner.capture(
+        session_id="sess-1",
+        jwt="jwt-1",
+        model="reactor/helios",
+        prompt=PROMPT,
+        prompt_command="set_prompt",
+        start_command="start",
+        references=[reference],
+        seconds=0.2,
+        output=output,
+        max_session_seconds=90,
+    )
+
+    reactor = FakeReactor.last
+    assert reactor is not None
+    assert reactor.model_name == "reactor/helios"
+    assert reactor.jwt == "jwt-1"
+    assert reactor.max_session_duration_seconds == 90
+    assert reactor.connected_session == "sess-1"
+    assert [command for command, _ in reactor.commands] == ["set_image", "set_prompt", "start"]
+    assert base64.b64decode(reactor.commands[0][1]["image_b64"]) == b"png-bytes"
+    assert reactor.commands[1][1] == {"prompt": PROMPT}
+    assert reactor.closed is True
+    probe = probe_media(output)
+    assert (probe.width, probe.height) == (48, 28)
+
+
+def test_the_sdk_runner_names_the_missing_dependency(monkeypatch, tmp_path: pathlib.Path) -> None:
+    monkeypatch.setitem(sys.modules, "reactor_sdk", None)
+
+    with pytest.raises(ShotError, match="reactor-sdk is not installed"):
+        SdkCaptureRunner().capture(
+            session_id="sess-1",
+            jwt="jwt-1",
+            model="reactor/longlive-v2",
+            prompt=PROMPT,
+            prompt_command="set_shot",
+            start_command="start",
+            references=[],
+            seconds=1.0,
+            output=tmp_path / "shot.mp4",
+            max_session_seconds=90,
+        )

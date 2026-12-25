@@ -2,8 +2,11 @@
 
 Every stage writes into a resumable `RunManifest`, and each provider sits behind
 an interface with a local stub, so `--offline` runs the whole chain with no
-internet, no keys and no paid call. A human approval gate sits between the
-quality gates and delivery; a rejection stops the run with its written reason.
+internet, no keys and no paid call. Before shooting, the generation stage draws
+the character and scene references from the storyboard and hands them to every
+shot; after each shot it lifts the file to 1080x1920 when it came back smaller.
+A human approval gate sits between the quality gates and delivery; a rejection
+stops the run with its written reason.
 """
 
 from __future__ import annotations
@@ -59,12 +62,27 @@ from engine.stages import (
     write_manifest,
 )
 from engine.validation import load_script_constraints
+from engine.visuals.checks import check_shot
+from engine.visuals.references import (
+    REFERENCES_NAME,
+    ReferenceError,
+    ReferenceImage,
+    ReferenceProvider,
+    StubReferenceProvider,
+    ensure_references,
+    references_for_shot,
+)
 from engine.visuals.shots import (
     ReactorProvider,
     ShotError,
     ShotProvider,
     ShotRequest,
     StubShotProvider,
+)
+from engine.visuals.upscale import (
+    UpscaleError,
+    Upscaler,
+    build_upscaler,
 )
 
 REQUEST_NAME = "pipeline_request.json"
@@ -113,6 +131,8 @@ class PipelineRequest(StrictModel):
     rejection_reason: str = (
         "The local stub rejected this cut to prove the gate records a written reason."
     )
+    references: bool = True
+    upscaler: str = Field(default="auto", pattern="^(auto|realesrgan|ffmpeg|none)$")
     resume: bool = True
     preset: str = Field(default="veryfast", min_length=1, max_length=20)
 
@@ -124,6 +144,8 @@ class PipelineContext:
     voice: VoiceSynthesizer
     shots: ShotProvider
     approvals: ApprovalChannel
+    references_provider: ReferenceProvider
+    upscaler: Upscaler | None = None
     approval_timeout: float = 900.0
 
     @property
@@ -281,7 +303,18 @@ def _stage_voice(ctx: PipelineContext) -> StageOutcome:
 def _stage_generation(ctx: PipelineContext) -> StageOutcome:
     stage = StageName.GENERATION
     storyboard = Storyboard.model_validate(_read_json(ctx.output / STORYBOARD_NAME))
+
+    references: list[ReferenceImage] = []
+    if ctx.request.references:
+        try:
+            references = ensure_references(
+                storyboard, output_dir=ctx.output, provider=ctx.references_provider
+            )
+        except (ReferenceError, MediaError) as exc:
+            return _failed(stage, f"references failed: {exc}")
+
     results = []
+    upscaled = 0
     for shot in storyboard.shots:
         request = ShotRequest(
             account=ctx.request.account,
@@ -289,11 +322,21 @@ def _stage_generation(ctx: PipelineContext) -> StageOutcome:
             prompt=shot.prompt,
             duration_seconds=shot.duration_seconds,
             output_path=ctx.output / SHOTS_DIR / f"{shot.name}.mp4",
+            references=references_for_shot(references, shot.name),
         )
         try:
-            results.append(ctx.shots.generate(request))
-        except (ShotError, MediaError) as exc:
+            result = ctx.shots.generate(request)
+            upscale = ctx.upscaler.upscale(result.path) if ctx.upscaler is not None else None
+            if upscale is not None and upscale.upscaled:
+                upscaled += 1
+            # The master shape is proven here, after the HD lift, never before it.
+            update: dict[str, Any] = {"check": check_shot(result.path)}
+            if upscale is not None:
+                update["upscale"] = upscale
+            result = result.model_copy(update=update)
+        except (ShotError, MediaError, UpscaleError) as exc:
             return _failed(stage, f"shot {shot.name} failed: {exc}")
+        results.append(result)
 
     _write_json(ctx.output / SHOTS_NAME, [result.model_dump(mode="json") for result in results])
     rejected = [
@@ -305,12 +348,19 @@ def _stage_generation(ctx: PipelineContext) -> StageOutcome:
         return _failed(stage, "shot checks failed: " + "; ".join(rejected))
 
     artifacts = [SHOTS_NAME, *(f"{SHOTS_DIR}/{result.shot_id}.mp4" for result in results)]
+    if references:
+        artifacts.insert(1, REFERENCES_NAME)
     return StageOutcome(
         result=StageResult(
             stage=stage,
             status=StageStatus.COMPLETED,
             artifacts=artifacts,
-            metrics={"shots": len(results), "provider": ctx.shots.name},
+            metrics={
+                "shots": len(results),
+                "provider": ctx.shots.name,
+                "references": len(references),
+                "upscaled": upscaled,
+            },
         ),
         artifacts=artifacts,
     )
@@ -480,6 +530,8 @@ def _echo(request: PipelineRequest) -> dict[str, Any]:
         "brief": request.brief,
         "duration_seconds": request.duration_seconds,
         "offline": request.offline,
+        "references": request.references,
+        "upscaler": request.upscaler,
     }
 
 
@@ -515,6 +567,8 @@ def run_pipeline(
     voice: VoiceSynthesizer | None = None,
     shots: ShotProvider | None = None,
     approvals: ApprovalChannel | None = None,
+    references_provider: ReferenceProvider | None = None,
+    upscaler: Upscaler | None = None,
     approval_timeout: float = 900.0,
 ) -> dict[str, Any]:
     """Run every stage; offline by default, resumable from the manifest."""
@@ -532,6 +586,10 @@ def run_pipeline(
         )
     if approvals is None:
         approvals = _build_approvals(request)
+    if references_provider is None:
+        references_provider = StubReferenceProvider()
+    if upscaler is None:
+        upscaler = build_upscaler(request.upscaler)
 
     ctx = PipelineContext(
         request=request,
@@ -539,6 +597,8 @@ def run_pipeline(
         voice=voice,
         shots=shots,
         approvals=approvals,
+        references_provider=references_provider,
+        upscaler=upscaler,
         approval_timeout=approval_timeout,
     )
 

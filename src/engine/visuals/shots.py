@@ -1,32 +1,50 @@
-"""Shot generation: one interface, a Reactor adapter and a deterministic stub.
+"""Shot generation: one interface, an economical Reactor adapter and a stub.
 
-The Reactor adapter reads its key from `REACTOR_API_KEY` (environment only) and
-posts to `REACTOR_BASE_URL`. Its reply contract is `{"video_base64": ...}` — the
-endpoint must be confirmed against the live reactor_sdk documentation before a
-paid run, which is exactly why the stub exists and is the default.
+Reactor contract pinned from docs.reactor.inc (billing, authentication, create a
+session, end a session, Python SDK) on 2026-12-25:
+
+  POST   {base}/tokens          Reactor-API-Key: rk_...  -> {"jwt", "expires_at"}
+  POST   {base}/sessions        Bearer <jwt>             -> {"session_id", "state"}
+  DELETE {base}/sessions/{id}   Bearer <jwt>             ends it in any state
+
+Reactor bills per GPU-second while a session holds a GPU, and a recoverable
+disconnect keeps billing because the GPU stays reserved. So every shot mints a
+token that may create exactly one session, opens one session, and ends it in a
+`finally` block; Python's `disconnect()` has no recoverable option either. The
+token also carries a hard `max_session_duration_seconds` cap, so a crashed
+process cannot bill past that ceiling.
+
+Cheapest-first model policy lives in `config/reactor.yaml`: the default model
+must sit on the cheapest tier, and a shot that carries reference images switches
+to the model that accepts them.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
-import binascii
 import hashlib
 import os
 import pathlib
-from collections.abc import Mapping
-from typing import Protocol
+import re
+import subprocess
+import time
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol
 
 from pydantic import Field
 
 from engine.brain.transport import Transport, TransportError, UrllibTransport
+from engine.config import load_reactor_config
 from engine.contracts import AccountId, StrictModel
 from engine.edit.render import require_binary, run_media_command
 from engine.visuals.checks import ShotCheck, check_shot
+from engine.visuals.upscale import UpscaleResult
 
 REACTOR_API_KEY_ENV = "REACTOR_API_KEY"
 REACTOR_BASE_URL_ENV = "REACTOR_BASE_URL"
-DEFAULT_REACTOR_BASE_URL = "https://api.reactor.inc/v1"
 MIN_SHOT_BYTES = 1024
+MAX_REFERENCES = 9
 
 
 class ShotError(RuntimeError):
@@ -40,6 +58,7 @@ class ShotRequest(StrictModel):
     duration_seconds: float = Field(gt=0, le=30)
     output_path: pathlib.Path
     aspect_ratio: str = Field(default="9:16", pattern="^[0-9]+:[0-9]+$")
+    references: list[pathlib.Path] = Field(default_factory=list, max_length=MAX_REFERENCES)
 
 
 class ShotResult(StrictModel):
@@ -48,6 +67,10 @@ class ShotResult(StrictModel):
     provider: str
     duration_seconds: float = Field(gt=0)
     check: ShotCheck
+    model: str | None = None
+    estimated_usd: float | None = Field(default=None, ge=0)
+    references: list[str] = Field(default_factory=list)
+    upscale: UpscaleResult | None = None
 
 
 class ShotProvider(Protocol):
@@ -56,36 +79,248 @@ class ShotProvider(Protocol):
     def generate(self, request: ShotRequest) -> ShotResult: ...
 
 
-def _write_shot(request: ShotRequest, payload: bytes, provider: str) -> ShotResult:
-    if len(payload) < MIN_SHOT_BYTES:
-        raise ShotError(f"{provider} returned {len(payload)} bytes, too small to be a shot")
-    request.output_path.parent.mkdir(parents=True, exist_ok=True)
-    request.output_path.write_bytes(payload)
-    return ShotResult(
-        shot_id=request.shot_id,
-        path=str(request.output_path),
-        provider=provider,
-        duration_seconds=request.duration_seconds,
-        check=check_shot(request.output_path),
+class CaptureRunner(Protocol):
+    def capture(
+        self,
+        *,
+        session_id: str,
+        jwt: str,
+        model: str,
+        prompt: str,
+        prompt_command: str,
+        start_command: str,
+        references: Sequence[pathlib.Path],
+        seconds: float,
+        output: pathlib.Path,
+        max_session_seconds: float,
+    ) -> None: ...
+
+
+def _already_ended(message: str) -> bool:
+    """A session the SDK already closed answers 404/409; that is success here."""
+    return re.search(r"\b(404|409)\b", message) is not None
+
+
+def _check_shot_file(path: pathlib.Path, provider: str) -> ShotCheck:
+    """Prove the file is real video; the master size is checked after the HD lift."""
+    if not path.is_file():
+        raise ShotError(f"{provider} produced no file at {path}")
+    if path.stat().st_size < MIN_SHOT_BYTES:
+        raise ShotError(f"{provider} produced {path.stat().st_size} bytes, too small to be a shot")
+    return check_shot(path, min_width=1, min_height=1)
+
+
+def _encode_frames(frames: Sequence[Any], output: pathlib.Path, *, fps: int) -> None:
+    """Pipe the session's video frames into one H.264 file."""
+    height, width = frames[0].shape[:2]
+    process = subprocess.Popen(
+        [
+            require_binary("ffmpeg"),
+            "-hide_banner",
+            "-nostdin",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{width}x{height}",
+            "-r",
+            str(fps),
+            "-i",
+            "-",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            str(output),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
+    try:
+        assert process.stdin is not None
+        for frame in frames:
+            process.stdin.write(frame.tobytes())
+        process.stdin.close()
+        stderr = process.stderr.read().decode("utf-8", "replace") if process.stderr else ""
+        if process.wait() != 0:
+            raise ShotError(f"Encoding the shot failed: {stderr[-400:]}")
+    finally:
+        if process.poll() is None:
+            process.kill()
+
+
+class SdkCaptureRunner:
+    """reactor-sdk capture for one shot: adopt the session and record its track.
+
+    Verified against the pinned `reactor-sdk==1.10.0` API: `Reactor(model_name=…,
+    jwt=…, max_session_duration_seconds=…)`, `await connect(session_id=…)`,
+    `tracks.with_kind("video").with_direction("recvonly").one()`, `on_frame`,
+    `send_command`, and the async context manager that closes on exit.
+    """
+
+    def __init__(
+        self,
+        *,
+        fps: int = 30,
+        grace_seconds: float = 10.0,
+        reactor_class: Any = None,
+    ) -> None:
+        self._fps = fps
+        self._grace = grace_seconds
+        self._reactor_class = reactor_class
+
+    def _load(self):
+        if self._reactor_class is not None:
+            return self._reactor_class
+        try:
+            from reactor_sdk import Reactor
+        except ImportError as exc:
+            raise ShotError(
+                "reactor-sdk is not installed; a live Reactor shot needs "
+                "'pip install reactor-sdk>=1.0' (its wheel ships the native library)"
+            ) from exc
+        return Reactor
+
+    def capture(
+        self,
+        *,
+        session_id: str,
+        jwt: str,
+        model: str,
+        prompt: str,
+        prompt_command: str,
+        start_command: str,
+        references: Sequence[pathlib.Path],
+        seconds: float,
+        output: pathlib.Path,
+        max_session_seconds: float,
+    ) -> None:
+        asyncio.run(
+            self._capture(
+                self._load(),
+                session_id=session_id,
+                jwt=jwt,
+                model=model,
+                prompt=prompt,
+                prompt_command=prompt_command,
+                start_command=start_command,
+                references=references,
+                seconds=seconds,
+                output=output,
+                max_session_seconds=max_session_seconds,
+            )
+        )
+
+    async def _capture(
+        self,
+        reactor_class,
+        *,
+        session_id: str,
+        jwt: str,
+        model: str,
+        prompt: str,
+        prompt_command: str,
+        start_command: str,
+        references: Sequence[pathlib.Path],
+        seconds: float,
+        output: pathlib.Path,
+        max_session_seconds: float,
+    ) -> None:
+        frames: list[Any] = []
+        wanted = max(int(seconds * self._fps), 1)
+        async with reactor_class(
+            model_name=model,
+            jwt=jwt,
+            max_session_duration_seconds=int(max_session_seconds),
+        ) as reactor:
+            await reactor.connect(session_id=session_id)
+            track = reactor.tracks.with_kind("video").with_direction("recvonly").one()
+
+            @track.on_frame
+            def collect(frame) -> None:
+                frames.append(frame)
+
+            deadline = time.monotonic() + seconds + self._grace
+            while not _is_ready(reactor) and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            if references:
+                image = base64.b64encode(references[0].read_bytes()).decode("ascii")
+                await reactor.send_command("set_image", {"image_b64": image})
+            await reactor.send_command(prompt_command, {"prompt": prompt})
+            await reactor.send_command(start_command, {})
+            while len(frames) < wanted and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+        if not frames:
+            raise ShotError(f"Reactor session {session_id} produced no frames")
+        _encode_frames(frames[:wanted], output, fps=self._fps)
+
+
+def _is_ready(reactor) -> bool:
+    status = getattr(reactor, "status", None)
+    return str(getattr(status, "value", status)).lower() == "ready"
 
 
 class ReactorProvider:
+    """Economy-mode Reactor shots: cheapest model, one session, always ended."""
+
     name = "reactor"
 
     def __init__(
         self,
         *,
+        config_dir: str | pathlib.Path | None = None,
         transport: Transport | None = None,
         environ: Mapping[str, str] | None = None,
-        timeout: float = 300.0,
-        base_url: str | None = None,
+        capture: CaptureRunner | None = None,
+        model: str | None = None,
+        timeout: float = 120.0,
     ) -> None:
+        self._config = load_reactor_config(config_dir)
         self._transport = transport or UrllibTransport()
         self._env = os.environ if environ is None else environ
         self._timeout = timeout
-        configured = base_url or self._env.get(REACTOR_BASE_URL_ENV) or DEFAULT_REACTOR_BASE_URL
-        self._base_url = configured.rstrip("/")
+        self._model = self._known_model(model or self._config["default_model"])
+        self._capture = capture or SdkCaptureRunner()
+
+    def _known_model(self, slug: str) -> str:
+        models = self._config["models"]
+        if slug not in models:
+            raise ShotError(
+                f"{slug!r} is not in the reactor.yaml economy list "
+                f"({', '.join(sorted(models))}); the provider never starts a model "
+                "the budget policy does not know"
+            )
+        return slug
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    @property
+    def config(self) -> dict[str, Any]:
+        return self._config
+
+    def model_for(self, request: ShotRequest) -> str:
+        return self._config["reference_model"] if request.references else self._model
+
+    def estimate_usd(self, slug: str, seconds: float) -> float:
+        cost = self._config["models"][slug]["cost_per_minute_usd"]
+        return round(seconds / 60 * cost, 4)
+
+    def _guard_budget(self, slug: str, seconds: float) -> float:
+        estimate = self.estimate_usd(slug, seconds)
+        ceiling = self._config["budget"]["max_usd_per_shot"]
+        if estimate > ceiling:
+            raise ShotError(
+                f"{slug} for {seconds:.1f}s would cost about ${estimate:.3f}, over the "
+                f"${ceiling:.2f} per-shot ceiling in reactor.yaml"
+            )
+        return estimate
 
     def api_key(self) -> str:
         key = self._env.get(REACTOR_API_KEY_ENV)
@@ -96,31 +331,120 @@ class ReactorProvider:
             )
         return key
 
-    def generate(self, request: ShotRequest) -> ShotResult:
-        api_key = self.api_key()
+    def _base_url(self) -> str:
+        configured = self._env.get(REACTOR_BASE_URL_ENV) or self._config["api"]["base_url"]
+        return str(configured).rstrip("/")
+
+    def _version_headers(self) -> dict[str, str]:
+        version = self._config["api"]["api_version"]
+        return {"Reactor-API-Version": version} if version else {}
+
+    def _mint_session_token(self, slug: str) -> str:
+        session = self._config["session"]
         payload = {
-            "prompt": request.prompt,
-            "aspect_ratio": request.aspect_ratio,
-            "duration_seconds": request.duration_seconds,
-            "reply_format": "base64",
+            "expires_after": int(session["token_lifetime_seconds"]),
+            "authorization_details": [
+                {
+                    "type": "session",
+                    "resources": {"models": {"match": [slug]}},
+                    "constraints": {
+                        "max_sessions": session["max_sessions_per_token"],
+                        "max_session_duration_seconds": int(session["max_session_seconds"]),
+                    },
+                }
+            ],
         }
+        response = self._transport.post_json(
+            f"{self._base_url()}{self._config['api']['tokens_path']}",
+            payload,
+            timeout=self._timeout,
+            headers={"Reactor-API-Key": self.api_key(), **self._version_headers()},
+        )
+        token = response.get("jwt")
+        if not isinstance(token, str) or not token:
+            raise ShotError("Reactor /tokens returned no jwt")
+        return token
+
+    def _start_session(self, slug: str, token: str) -> str:
+        response = self._transport.post_json(
+            f"{self._base_url()}{self._config['api']['sessions_path']}",
+            {"model": {"name": slug}},
+            timeout=self._timeout,
+            headers={"Authorization": f"Bearer {token}", **self._version_headers()},
+        )
+        session_id = response.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            raise ShotError("Reactor /sessions returned no session_id")
+        return session_id
+
+    def _end_session(self, session_id: str, token: str) -> None:
+        """End the session; a session the SDK already closed counts as ended."""
+        url = f"{self._base_url()}{self._config['api']['sessions_path']}/{session_id}"
+        headers = {"Authorization": f"Bearer {token}", **self._version_headers()}
+        reason = {"reason": self._config["session"]["close_reason"]}
         try:
-            response = self._transport.post_json(
-                f"{self._base_url}/shots",
-                payload,
-                timeout=self._timeout,
-                headers={"Authorization": f"Bearer {api_key}"},
+            self._transport.request_json(
+                "DELETE", url, reason, timeout=self._timeout, headers=headers
             )
         except TransportError as exc:
-            raise ShotError(f"Reactor request failed: {exc}") from exc
-        encoded = response.get("video_base64")
-        if not isinstance(encoded, str) or not encoded:
-            raise ShotError("Reactor response carried no video_base64")
+            if _already_ended(str(exc)):
+                return
+            # The reason is metadata; never let it keep a GPU billing.
+            try:
+                self._transport.request_json(
+                    "DELETE", url, None, timeout=self._timeout, headers=headers
+                )
+            except TransportError as retry_exc:
+                if _already_ended(str(retry_exc)):
+                    return
+                raise
+
+    def generate(self, request: ShotRequest) -> ShotResult:
+        slug = self._known_model(self.model_for(request))
+        estimate = self._guard_budget(slug, request.duration_seconds)
+        model_config = self._config["models"][slug]
+        self.api_key()
+
+        token = self._mint_session_token(slug)
+        session_id = self._start_session(slug, token)
+        failure: Exception | None = None
         try:
-            video = base64.b64decode(encoded, validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise ShotError("Reactor returned video that is not valid base64") from exc
-        return _write_shot(request, video, self.name)
+            self._capture.capture(
+                session_id=session_id,
+                jwt=token,
+                model=slug,
+                prompt=request.prompt,
+                prompt_command=model_config["prompt_command"],
+                start_command=model_config["start_command"],
+                references=request.references,
+                seconds=request.duration_seconds,
+                output=request.output_path,
+                max_session_seconds=self._config["session"]["max_session_seconds"],
+            )
+        except Exception as exc:
+            failure = exc
+        finally:
+            try:
+                self._end_session(session_id, token)
+            except (ShotError, TransportError) as exc:
+                if failure is None:
+                    failure = ShotError(
+                        f"Reactor session {session_id} could not be ended ({exc}); it may bill "
+                        "until the token expires"
+                    )
+        if failure is not None:
+            raise failure
+
+        return ShotResult(
+            shot_id=request.shot_id,
+            path=str(request.output_path),
+            provider=self.name,
+            duration_seconds=request.duration_seconds,
+            check=_check_shot_file(request.output_path, self.name),
+            model=slug,
+            estimated_usd=estimate,
+            references=[str(reference) for reference in request.references],
+        )
 
 
 class StubShotProvider:
@@ -128,8 +452,9 @@ class StubShotProvider:
 
     name = "stub"
 
-    def __init__(self, *, preset: str = "veryfast") -> None:
+    def __init__(self, *, preset: str = "veryfast", size: str = "1080x1920") -> None:
         self._preset = preset
+        self._size = size
 
     def generate(self, request: ShotRequest) -> ShotResult:
         binary = require_binary("ffmpeg")
@@ -145,7 +470,7 @@ class StubShotProvider:
                 "-f",
                 "lavfi",
                 "-i",
-                f"testsrc2=s=1080x1920:r=30:d={request.duration_seconds:.3f}",
+                f"testsrc2=s={self._size}:r=30:d={request.duration_seconds:.3f}",
                 "-vf",
                 f"hue=h={hue}",
                 "-c:v",
@@ -162,5 +487,7 @@ class StubShotProvider:
             path=str(request.output_path),
             provider=self.name,
             duration_seconds=request.duration_seconds,
-            check=check_shot(request.output_path),
+            check=_check_shot_file(request.output_path, self.name),
+            model=self.name,
+            references=[str(reference) for reference in request.references],
         )

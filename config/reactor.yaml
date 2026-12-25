@@ -1,0 +1,41 @@
+schema_version: 1
+# Reactor is a real-time session platform: you pay per second of session time
+# while it holds a GPU, and a recoverable disconnect keeps billing because the
+# GPU stays reserved. The engine therefore opens one session per shot, mints a
+# single-use session token, and ends the session in a finally block.
+# Verified against docs.reactor.inc (Pricing & Billing, Authentication, Create a
+# session, End a session, Python SDK) on 2026-12-25.
+api:
+  base_url: https://api.reactor.inc
+  tokens_path: /tokens
+  sessions_path: /sessions
+  api_version: "1"
+
+video:
+  # Cheapest hosted video models first; the default must be one of the cheapest.
+  # cost_per_minute_usd is the budget figure the run guard enforces (owner
+  # figure, re-check on the model catalog page before a paid run).
+  economy:
+    reactor/longlive-v2:
+      cost_per_minute_usd: 0.102
+      references: none
+      prompt_command: set_shot
+      start_command: start
+    reactor/helios:
+      cost_per_minute_usd: 0.102
+      references: image_b64
+      prompt_command: set_prompt
+      start_command: start
+  default_model: reactor/longlive-v2
+  reference_model: reactor/helios
+
+session:
+  # One token, one session: a second shot must mint a new token, so a leaked or
+  # cached session cannot quietly start more GPU time.
+  max_sessions_per_token: 1
+  max_session_seconds: 90
+  token_lifetime_seconds: 600
+  close_reason: cinematic-short-engine shot complete
+
+budget:
+  max_usd_per_shot: 0.30
