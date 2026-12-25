@@ -4,9 +4,10 @@ The core image ships Debian bookworm FFmpeg 5.1.9, so this module deliberately
 avoids anything newer: `color`, `concat`, `subtitles` (libass), `aformat`,
 `aresample`, `loudnorm`, `apad` and `atrim` all exist in 5.1.
 
-Video is built from the EDL itself: every renderable element is a solid colour
-block of its declared length, and the burned subtitle track carries the words.
-Anything the renderer cannot honestly draw raises instead of guessing.
+Video is built from the EDL itself: colour blocks, still images and video
+clips (scaled and cropped to 1080x1920 @ 30) of their declared lengths, with
+the burned subtitle track carrying the words. Anything the renderer cannot
+honestly draw raises instead of guessing.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Sequence
+from itertools import chain
 
 from pydantic import Field
 
@@ -131,16 +133,61 @@ def _element_seconds(element: ElementDecision) -> tuple[float, float]:
     return element.start_seconds, element.duration_seconds
 
 
-def _require_color(element: ElementDecision) -> None:
-    if element.kind is not ElementKind.COLOR:
+_RENDERABLE = (ElementKind.COLOR, ElementKind.IMAGE, ElementKind.VIDEO)
+
+
+def _require_renderable(element: ElementDecision) -> None:
+    if element.kind not in _RENDERABLE:
         raise MediaError(
-            f"Element {element.name!r} has kind {element.kind.value!r}; the vertical slice renderer "
-            "only draws colour blocks and burned subtitles"
+            f"Element {element.name!r} has kind {element.kind.value!r}; the renderer draws colour "
+            "blocks, images and video clips, plus burned subtitles"
         )
 
 
+def _media_path(element: ElementDecision) -> pathlib.Path:
+    raw = element.parameters.get("path")
+    if not isinstance(raw, str) or not raw.strip():
+        raise MediaError(f"Element {element.name!r} needs parameters.path to an existing media file")
+    path = pathlib.Path(raw)
+    if not path.is_absolute():
+        path = pathlib.Path.cwd() / path
+    if not path.is_file():
+        raise MediaError(f"Element {element.name!r} points at a missing file: {path}")
+    return path
+
+
+def _fit_chain(element: ElementDecision, *, width: int, height: int) -> str:
+    fit = str(element.parameters.get("fit", "cover"))
+    if fit == "cover":
+        return f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}"
+    if fit == "contain":
+        background = str(element.parameters.get("background", "#0B1F33")).lstrip("#")
+        if len(background) != 6:
+            raise MediaError(
+                f"Element {element.name!r} needs parameters.background as 6-digit hex, "
+                f"got {background!r}"
+            )
+        return (
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x{background}"
+        )
+    raise MediaError(f"Element {element.name!r} has fit={fit!r}; use 'cover' or 'contain'")
+
+
+def _trim_start(element: ElementDecision) -> float:
+    raw = element.parameters.get("trim_start", 0.0)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise MediaError(
+            f"Element {element.name!r} has a non-numeric trim_start: {raw!r}"
+        ) from exc
+    if value < 0:
+        raise MediaError(f"Element {element.name!r} has a negative trim_start: {value}")
+    return value
+
+
 def _color_filter(element: ElementDecision, *, width: int, height: int, fps: int, label: str) -> str:
-    _require_color(element)
     color = str(element.parameters.get("color", "")).lstrip("#")
     if len(color) != 6:
         raise MediaError(
@@ -151,6 +198,68 @@ def _color_filter(element: ElementDecision, *, width: int, height: int, fps: int
         f"color=c=0x{color}:s={width}x{height}:r={fps}:d={duration:.3f},"
         f"format=yuv420p[{label}]"
     )
+
+
+def _build_timeline(
+    edl: EDL, *, width: int, height: int, fps: int
+) -> tuple[list[list[str]], list[str], list[str]]:
+    """Turn the EDL into FFmpeg input groups plus the chains that yield [vN] labels."""
+    file_inputs: list[list[str]] = []
+    filters: list[str] = []
+    labels: list[str] = []
+    expected_start = 0.0
+    for index, element in enumerate(edl.elements):
+        _require_renderable(element)
+        start, duration = _element_seconds(element)
+        if abs(start - expected_start) > 0.001:
+            raise MediaError(
+                f"Element {element.name!r} starts at {start:.3f}s but the previous element ends at "
+                f"{expected_start:.3f}s; the renderer builds a gapless timeline"
+            )
+        expected_start = start + duration
+        label = f"v{index}"
+
+        if element.kind is ElementKind.COLOR:
+            filters.append(_color_filter(element, width=width, height=height, fps=fps, label=label))
+        elif element.kind is ElementKind.IMAGE:
+            path = _media_path(element)
+            file_inputs.append(
+                [
+                    "-loop",
+                    "1",
+                    "-framerate",
+                    str(fps),
+                    "-t",
+                    f"{duration:.3f}",
+                    "-i",
+                    str(path),
+                ]
+            )
+            filters.append(
+                f"[{len(file_inputs) - 1}:v]"
+                f"{_fit_chain(element, width=width, height=height)},"
+                f"fps={fps},setsar=1,format=yuv420p[{label}]"
+            )
+        else:
+            path = _media_path(element)
+            file_inputs.append(
+                [
+                    "-ss",
+                    f"{_trim_start(element):.3f}",
+                    "-t",
+                    f"{duration:.3f}",
+                    "-i",
+                    str(path),
+                ]
+            )
+            filters.append(
+                f"[{len(file_inputs) - 1}:v]"
+                f"{_fit_chain(element, width=width, height=height)},"
+                f"fps={fps},setsar=1,tpad=stop_mode=clone:stop_duration={duration:.3f},"
+                f"trim=duration={duration:.3f},setpts=PTS-STARTPTS,format=yuv420p[{label}]"
+            )
+        labels.append(f"[{label}]")
+    return file_inputs, filters, labels
 
 
 def render_edl(
@@ -164,7 +273,7 @@ def render_edl(
     resolution: tuple[int, int] = DEFAULT_RESOLUTION,
     ffmpeg: str | None = None,
 ) -> RenderResult:
-    """Render one vertical master: colour blocks from the EDL, burned cues, normalised audio."""
+    """Render one vertical master: EDL media to 1080x1920@30, burned cues, normalised audio."""
     binary = ffmpeg or require_binary("ffmpeg")
     audio = pathlib.Path(audio_path)
     if not audio.is_file():
@@ -173,8 +282,7 @@ def render_edl(
     output.parent.mkdir(parents=True, exist_ok=True)
 
     width, height = resolution
-    for element in edl.elements:
-        _require_color(element)
+    file_inputs, filters, labels = _build_timeline(edl, width=width, height=height, fps=fps)
     total = max(start + duration for start, duration in map(_element_seconds, edl.elements))
     if edl.total_duration_seconds is not None and edl.total_duration_seconds < total - 0.001:
         raise MediaError(
@@ -188,18 +296,11 @@ def render_edl(
             build_ass(cues, width=width, height=height), encoding="utf-8"
         )
 
-        filters: list[str] = []
-        labels: list[str] = []
-        for index, element in enumerate(edl.elements):
-            label = f"v{index}"
-            filters.append(
-                _color_filter(element, width=width, height=height, fps=fps, label=label)
-            )
-            labels.append(f"[{label}]")
+        audio_index = len(file_inputs)
         filters.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0[vcat]")
         filters.append("[vcat]subtitles=subs.ass[vout]")
         filters.append(
-            "[0:a]aformat=channel_layouts=stereo,aresample=48000,"
+            f"[{audio_index}:a]aformat=channel_layouts=stereo,aresample=48000,"
             "loudnorm=I=-14:TP=-1:LRA=11,aresample=48000,"
             f"apad,atrim=0:{total:.3f}[aout]"
         )
@@ -209,6 +310,7 @@ def render_edl(
             "-hide_banner",
             "-nostdin",
             "-y",
+            *chain.from_iterable(file_inputs),
             "-i",
             str(audio.resolve()),
             "-filter_complex",

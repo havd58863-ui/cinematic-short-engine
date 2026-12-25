@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import pathlib
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from typing import Any
 
 import pytest
 
@@ -21,7 +22,13 @@ def ffmpeg_binary() -> str:
 
 @pytest.fixture()
 def make_tone(ffmpeg_binary: str) -> Callable[..., pathlib.Path]:
-    def _make(target: pathlib.Path, seconds: float, *, silent: bool = False) -> pathlib.Path:
+    def _make(
+        target: pathlib.Path,
+        seconds: float,
+        *,
+        silent: bool = False,
+        gain_db: float = 0.0,
+    ) -> pathlib.Path:
         if silent:
             source = ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
         else:
@@ -38,6 +45,8 @@ def make_tone(ffmpeg_binary: str) -> Callable[..., pathlib.Path]:
                 "-nostdin",
                 "-y",
                 *source,
+                "-af",
+                f"volume={gain_db}dB",
                 "-t",
                 f"{seconds:.3f}",
                 "-ac",
@@ -101,5 +110,95 @@ def make_video(ffmpeg_binary: str) -> Callable[..., pathlib.Path]:
             ]
         )
         return target
+
+    return _make
+
+
+@pytest.fixture()
+def make_image(ffmpeg_binary: str) -> Callable[..., pathlib.Path]:
+    def _make(target: pathlib.Path, *, size: str = "1920x1080") -> pathlib.Path:
+        run_media_command(
+            [
+                ffmpeg_binary,
+                "-hide_banner",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"testsrc2=s={size}:r=30",
+                "-frames:v",
+                "1",
+                str(target),
+            ]
+        )
+        return target
+
+    return _make
+
+
+@pytest.fixture()
+def make_clip(ffmpeg_binary: str) -> Callable[..., pathlib.Path]:
+    def _make(
+        target: pathlib.Path,
+        *,
+        size: str = "1080x1920",
+        seconds: float = 3.0,
+        fps: int = 30,
+    ) -> pathlib.Path:
+        run_media_command(
+            [
+                ffmpeg_binary,
+                "-hide_banner",
+                "-nostdin",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"testsrc2=s={size}:r={fps}:d={seconds:.3f}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                str(target),
+            ]
+        )
+        return target
+
+    return _make
+
+
+class StubTransport:
+    """Queued replies and recorded calls: the offline stand-in for every provider."""
+
+    def __init__(self, responses: list[Any]) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    def post_json(
+        self,
+        url: str,
+        payload: Mapping[str, Any],
+        *,
+        timeout: float,
+        headers: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        self.calls.append(
+            {"url": url, "payload": payload, "timeout": timeout, "headers": headers}
+        )
+        if not self._responses:
+            raise AssertionError("StubTransport ran out of queued responses")
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+@pytest.fixture()
+def stub_transport() -> Callable[..., StubTransport]:
+    def _make(responses: list[Any]) -> StubTransport:
+        return StubTransport(responses)
 
     return _make
