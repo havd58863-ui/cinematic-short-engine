@@ -98,6 +98,7 @@ class StubApprovalChannel:
             decided_at=datetime.now(UTC),
             note=note,
             artifact_refs=[str(request.video_path)],
+            account=request.account,
         )
 
 
@@ -226,4 +227,5 @@ class TelegramApprovalChannel:
             decided_at=datetime.now(UTC),
             note=note,
             artifact_refs=[str(request.video_path)],
+            account=request.account,
         )

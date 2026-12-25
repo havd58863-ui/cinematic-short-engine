@@ -70,6 +70,8 @@ class ShotResult(StrictModel):
     model: str | None = None
     estimated_usd: float | None = Field(default=None, ge=0)
     references: list[str] = Field(default_factory=list)
+    skipped_references: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
     upscale: UpscaleResult | None = None
 
 
@@ -99,6 +101,23 @@ class CaptureRunner(Protocol):
 def _already_ended(message: str) -> bool:
     """A session the SDK already closed answers 404/409; that is success here."""
     return re.search(r"\b(404|409)\b", message) is not None
+
+
+def _budget_or_quota_error(slug: str, exc: Exception) -> Exception:
+    """Payment and rate answers stop the run at once instead of being retried."""
+    status = getattr(exc, "status", None)
+    message = str(exc)
+    if status == 402 or re.search(r"\b402\b", message):
+        return ShotError(
+            f"Reactor refused {slug} with 402 (payment required); stopping before any more "
+            "GPU time is billed"
+        )
+    if status == 429 or re.search(r"\b429\b", message):
+        return ShotError(
+            f"Reactor refused {slug} with 429 (rate limit); stopping instead of retrying a "
+            "billing endpoint"
+        )
+    return exc
 
 
 def _check_shot_file(path: pathlib.Path, provider: str) -> ShotCheck:
@@ -286,6 +305,7 @@ class ReactorProvider:
         self._timeout = timeout
         self._model = self._known_model(model or self._config["default_model"])
         self._capture = capture or SdkCaptureRunner()
+        self._spent_usd = 0.0
 
     def _known_model(self, slug: str) -> str:
         models = self._config["models"]
@@ -312,6 +332,11 @@ class ReactorProvider:
         cost = self._config["models"][slug]["cost_per_minute_usd"]
         return round(seconds / 60 * cost, 4)
 
+    @property
+    def spent_usd(self) -> float:
+        """What this provider has already been billed in this process."""
+        return round(self._spent_usd, 4)
+
     def _guard_budget(self, slug: str, seconds: float) -> float:
         estimate = self.estimate_usd(slug, seconds)
         ceiling = self._config["budget"]["max_usd_per_shot"]
@@ -320,7 +345,26 @@ class ReactorProvider:
                 f"{slug} for {seconds:.1f}s would cost about ${estimate:.3f}, over the "
                 f"${ceiling:.2f} per-shot ceiling in reactor.yaml"
             )
+        run_ceiling = self._config["budget"]["max_usd_per_run"]
+        if self._spent_usd + estimate > run_ceiling:
+            raise ShotError(
+                f"this run has spent ${self._spent_usd:.3f} of ${run_ceiling:.2f}; "
+                f"{slug} for {seconds:.1f}s would add ${estimate:.3f} and cross the "
+                "max_usd_per_run ceiling in reactor.yaml"
+            )
         return estimate
+
+    def _billed_references(self, slug: str, request: ShotRequest) -> tuple[list, list, list]:
+        """`set_image` carries one image; anything past the model limit is recorded, not dropped."""
+        limit = int(self._config["models"][slug]["max_references"])
+        sent = list(request.references[:limit])
+        skipped = list(request.references[limit:])
+        warnings = [
+            f"{slug} accepts {limit} reference image(s) per session; "
+            f"skipped {path.name} for {request.shot_id} (the single set_image slot is taken)"
+            for path in skipped
+        ]
+        return sent, skipped, warnings
 
     def api_key(self) -> str:
         key = self._env.get(REACTOR_API_KEY_ENV)
@@ -404,9 +448,13 @@ class ReactorProvider:
         estimate = self._guard_budget(slug, request.duration_seconds)
         model_config = self._config["models"][slug]
         self.api_key()
+        references, skipped, warnings = self._billed_references(slug, request)
 
-        token = self._mint_session_token(slug)
-        session_id = self._start_session(slug, token)
+        try:
+            token = self._mint_session_token(slug)
+            session_id = self._start_session(slug, token)
+        except TransportError as exc:
+            raise _budget_or_quota_error(slug, exc) from exc
         failure: Exception | None = None
         try:
             self._capture.capture(
@@ -416,13 +464,13 @@ class ReactorProvider:
                 prompt=request.prompt,
                 prompt_command=model_config["prompt_command"],
                 start_command=model_config["start_command"],
-                references=request.references,
+                references=references,
                 seconds=request.duration_seconds,
                 output=request.output_path,
                 max_session_seconds=self._config["session"]["max_session_seconds"],
             )
         except Exception as exc:
-            failure = exc
+            failure = _budget_or_quota_error(slug, exc) if isinstance(exc, TransportError) else exc
         finally:
             try:
                 self._end_session(session_id, token)
@@ -435,6 +483,7 @@ class ReactorProvider:
         if failure is not None:
             raise failure
 
+        self._spent_usd += estimate
         return ShotResult(
             shot_id=request.shot_id,
             path=str(request.output_path),
@@ -443,7 +492,9 @@ class ReactorProvider:
             check=_check_shot_file(request.output_path, self.name),
             model=slug,
             estimated_usd=estimate,
-            references=[str(reference) for reference in request.references],
+            references=[str(reference) for reference in references],
+            skipped_references=[str(reference) for reference in skipped],
+            warnings=warnings,
         )
 
 

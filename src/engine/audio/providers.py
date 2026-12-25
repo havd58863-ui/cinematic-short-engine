@@ -43,7 +43,26 @@ class SynthesisResult(StrictModel):
     voice: str
     path: str
     bytes_written: int = Field(gt=0)
+    model: str | None = None
+    attempts: int = Field(default=1, ge=1)
     fallback_reason: str | None = None
+
+
+QUOTA_MARKERS = (
+    "429",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "overloaded",
+)
+
+
+def is_quota_error(message: str) -> bool:
+    """A 429/quota answer means the next model may still serve this text."""
+    lowered = message.lower()
+    return any(marker in lowered for marker in QUOTA_MARKERS)
 
 
 def _decode_audio(encoded: str, source: str) -> bytes:
@@ -88,6 +107,15 @@ class GeminiTTSProvider:
             "(keys never live in code or config)"
         )
 
+    def candidates(self, profile: Mapping[str, Any], model: str | None) -> list[str]:
+        """The locked model wins; otherwise the probe order, de-duplicated."""
+        if model:
+            return [str(model)]
+        locked = profile.get("model")
+        if locked:
+            return [str(locked)]
+        return list(dict.fromkeys(str(m) for m in self._probe_order))
+
     def synthesize(
         self,
         request: VoiceRequest,
@@ -96,36 +124,48 @@ class GeminiTTSProvider:
         model: str | None = None,
     ) -> SynthesisResult:
         api_key = self.api_key()
-        chosen_model = model or profile.get("model") or (self._probe_order[0] if self._probe_order else None)
-        if not chosen_model:
+        candidates = self.candidates(profile, model)
+        if not candidates:
             raise VoiceError("voices.yaml has no locked TTS model; run the live probe first")
         voice = profile.get("voice_name")
         if not voice:
             raise VoiceError(
                 "voices.yaml has no auditioned voice_name; the owner must approve a voice first"
             )
-        payload = {
-            "contents": [{"parts": [{"text": f"{profile['style']}\n\n{request.text}"}]}],
-            "generationConfig": {
-                "responseModalities": ["AUDIO"],
-                "speechConfig": {
-                    "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": str(voice)}}
+        notes: list[str] = []
+        for attempt, chosen_model in enumerate(candidates, start=1):
+            payload = {
+                "contents": [{"parts": [{"text": f"{profile['style']}\n\n{request.text}"}]}],
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {
+                        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": str(voice)}}
+                    },
                 },
-            },
-        }
-        url = f"{GEMINI_ENDPOINT}/{chosen_model}:generateContent?key={api_key}"
-        try:
-            response = self._transport.post_json(url, payload, timeout=self._timeout)
-        except TransportError as exc:
-            raise VoiceError(f"Gemini TTS request failed: {exc}") from exc
-        audio = _decode_audio(_inline_audio(response), "Gemini TTS")
-        return SynthesisResult(
-            account=request.account,
-            engine=self.name,
-            voice=str(voice),
-            path=str(request.output_path),
-            bytes_written=_write(request, audio),
-        )
+            }
+            url = f"{GEMINI_ENDPOINT}/{chosen_model}:generateContent?key={api_key}"
+            try:
+                response = self._transport.post_json(url, payload, timeout=self._timeout)
+            except TransportError as exc:
+                message = f"Gemini TTS request failed on {chosen_model}: {exc}"
+                if attempt < len(candidates) and is_quota_error(str(exc)):
+                    notes.append(message)
+                    continue
+                if notes:
+                    raise VoiceError("; ".join([*notes, message])) from exc
+                raise VoiceError(message) from exc
+            audio = _decode_audio(_inline_audio(response), "Gemini TTS")
+            return SynthesisResult(
+                account=request.account,
+                engine=self.name,
+                voice=str(voice),
+                path=str(request.output_path),
+                bytes_written=_write(request, audio),
+                model=chosen_model,
+                attempts=attempt,
+                fallback_reason="; ".join(notes) or None,
+            )
+        raise VoiceError("; ".join(notes) or "Gemini TTS has no candidate model")
 
 
 def _inline_audio(response: Mapping[str, Any]) -> str:

@@ -19,11 +19,15 @@ video:
     reactor/longlive-v2:
       cost_per_minute_usd: 0.102
       references: none
+      max_references: 0
       prompt_command: set_shot
       start_command: start
+    # `set_image` carries ONE image: the shared character reference wins, the
+    # per-shot scene reference is recorded as skipped instead of being dropped silently.
     reactor/helios:
       cost_per_minute_usd: 0.102
       references: image_b64
+      max_references: 1
       prompt_command: set_prompt
       start_command: start
   default_model: reactor/longlive-v2
@@ -38,4 +42,7 @@ session:
   close_reason: cinematic-short-engine shot complete
 
 budget:
+  # Per-shot ceiling, plus a run ceiling the provider counts against every shot
+  # it has already paid for: three shots cannot add up past the run figure.
   max_usd_per_shot: 0.30
+  max_usd_per_run: 0.90

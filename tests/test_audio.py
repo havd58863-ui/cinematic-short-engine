@@ -14,6 +14,7 @@ from engine.audio.providers import (
     VoiceRequest,
     VoiceSynthesizer,
 )
+from engine.brain.transport import TransportError
 from engine.config import load_voices_config
 from engine.contracts import AccountId
 
@@ -160,3 +161,71 @@ def test_mastering_handles_a_silent_source(
     assert result.mode == "dynamic"
     assert result.lufs_before == -99.0
     assert pathlib.Path(result.path).is_file()
+
+
+def test_the_probe_order_drops_the_retired_model_and_falls_to_lite() -> None:
+    order = load_voices_config()["engines"]["gemini_tts"]["model_probe_order"]
+
+    assert order[0] == "gemini-3.8-flash-tts"
+    assert order[1] == "gemini-3.8-flash-lite-tts"
+    assert "gemini-3.1-flash-tts-preview" not in order
+
+
+def test_gemini_falls_to_the_lite_model_when_the_first_is_over_quota(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    stub = stub_transport([TransportError("429 RESOURCE_EXHAUSTED: quota"), _gemini_reply()])
+    provider = GeminiTTSProvider(
+        load_voices_config(), transport=stub, environ={"GEMINI_API_KEY": "env-only-key"}
+    )
+
+    result = provider.synthesize(_request(tmp_path), _profile(voice_name="Charon", model=None))
+
+    assert result.model == "gemini-3.8-flash-lite-tts"
+    assert result.attempts == 2
+    assert result.fallback_reason is not None and "429" in result.fallback_reason
+    assert "gemini-3.8-flash-tts:generateContent" in stub.calls[0]["url"]
+    assert "gemini-3.8-flash-lite-tts:generateContent" in stub.calls[1]["url"]
+    assert _request(tmp_path).output_path.read_bytes() == AUDIO_BYTES
+
+
+def test_gemini_does_not_switch_models_on_a_credential_error(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    stub = stub_transport([TransportError("403 API key not valid")])
+    provider = GeminiTTSProvider(
+        load_voices_config(), transport=stub, environ={"GEMINI_API_KEY": "bad"}
+    )
+
+    with pytest.raises(VoiceError, match="gemini-3.8-flash-tts"):
+        provider.synthesize(_request(tmp_path), _profile(voice_name="Charon", model=None))
+
+    assert len(stub.calls) == 1
+
+
+def test_every_candidate_failing_still_names_the_last_error(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    stub = stub_transport(
+        [TransportError("429 quota"), TransportError("429 quota")]
+    )
+    provider = GeminiTTSProvider(
+        load_voices_config(), transport=stub, environ={"GEMINI_API_KEY": "k"}
+    )
+
+    with pytest.raises(VoiceError, match="flash-lite-tts"):
+        provider.synthesize(_request(tmp_path), _profile(voice_name="Charon", model=None))
+
+    assert len(stub.calls) == 2
+
+
+def test_a_locked_model_never_probes(tmp_path: pathlib.Path, stub_transport) -> None:
+    stub = stub_transport([TransportError("429 quota")])
+    provider = GeminiTTSProvider(
+        load_voices_config(), transport=stub, environ={"GEMINI_API_KEY": "k"}
+    )
+
+    with pytest.raises(VoiceError, match="gemini-3.8-flash-tts"):
+        provider.synthesize(_request(tmp_path), _profile(voice_name="Charon", model="gemini-3.8-flash-tts"))
+
+    assert len(stub.calls) == 1

@@ -12,12 +12,14 @@ from typing import Any
 
 from engine.config import ConfigError, find_config_dir, load_yaml
 
+# The six keys a live run needs, and only these: doctor reports presence, never values.
 SECRET_ENV_NAMES = (
+    "CLOUDFLARE_ACCOUNT_ID",
+    "CLOUDFLARE_API_TOKEN",
     "GEMINI_API_KEY",
     "REACTOR_API_KEY",
     "TELEGRAM_BOT_TOKEN",
-    "TELEGRAM_OWNER_CHAT_ID",
-    "PEXELS_API_KEY",
+    "TELEGRAM_CHAT_ID",
 )
 
 
@@ -147,7 +149,7 @@ def diagnose(
         "notes": [
             "Secrets are reported as present/absent only; values are never printed.",
             "Module presence is checked without importing heavy ML libraries.",
-            "Live Gemini and Reactor checks require the owner's keys and are separate smoke gates.",
+            "Live Gemini, Reactor and Cloudflare checks need the owner's keys and are separate smoke gates.",
         ],
     }
 

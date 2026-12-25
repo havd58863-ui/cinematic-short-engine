@@ -395,3 +395,68 @@ def test_the_sdk_runner_names_the_missing_dependency(monkeypatch, tmp_path: path
             output=tmp_path / "shot.mp4",
             max_session_seconds=90,
         )
+
+
+def test_the_run_ceiling_counts_every_shot_already_paid_for(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    provider = _provider(stub_transport([*_happy_responses(), {}]))
+    provider._config["budget"]["max_usd_per_run"] = 0.02
+
+    first = provider.generate(_request(tmp_path, seconds=6.0))
+    assert first.estimated_usd == pytest.approx(0.0102)
+    assert provider.spent_usd == pytest.approx(0.0102)
+
+    with pytest.raises(ShotError, match="max_usd_per_run"):
+        provider.generate(_request(tmp_path, seconds=6.0))
+
+    assert provider.spent_usd == pytest.approx(0.0102)
+
+
+def test_two_reference_images_send_one_and_name_the_skipped_one(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    character = tmp_path / "character.png"
+    scene = tmp_path / "scene.png"
+    for path in (character, scene):
+        path.write_bytes(b"fake png")
+    provider = _provider(stub_transport(_happy_responses()))
+
+    result = provider.generate(_request(tmp_path, references=[character, scene]))
+
+    assert result.references == [str(character)]
+    assert result.skipped_references == [str(scene)]
+    assert "scene.png" in result.warnings[0]
+    assert provider._capture.calls[0]["references"] == [character]
+
+
+def test_only_the_image_model_names_a_reference_limit(stub_transport, tmp_path: pathlib.Path) -> None:
+    provider = _provider(stub_transport([]))
+    economy = provider.config["models"]
+
+    assert economy["reactor/longlive-v2"]["max_references"] == 0
+    assert economy["reactor/helios"]["max_references"] == 1
+    assert provider.model_for(_request(tmp_path)) == "reactor/longlive-v2"
+
+
+def test_a_rate_limited_token_stops_before_a_session_is_created(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    stub = stub_transport([TransportError("429 too many requests")])
+    provider = _provider(stub)
+
+    with pytest.raises(ShotError, match="429"):
+        provider.generate(_request(tmp_path))
+
+    assert [call["url"] for call in stub.calls] == [f"{API}/tokens"]
+    assert provider.spent_usd == 0.0
+
+
+def test_a_payment_refusal_stops_the_run_at_once(stub_transport, tmp_path: pathlib.Path) -> None:
+    stub = stub_transport([TransportError("402 payment required")])
+    provider = _provider(stub)
+
+    with pytest.raises(ShotError, match="402"):
+        provider.generate(_request(tmp_path))
+
+    assert len(stub.calls) == 1

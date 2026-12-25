@@ -92,6 +92,9 @@ class StageResult(StrictModel):
     artifacts: list[str] = Field(default_factory=list)
     metrics: dict[str, float | int | str | bool] = Field(default_factory=dict)
     error: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    duration_seconds: float | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def failed_stage_must_name_the_error(self) -> StageResult:
@@ -209,6 +212,9 @@ class ApprovalEvent(StrictModel):
     decided_at: datetime
     note: str | None = Field(default=None, max_length=1000)
     artifact_refs: list[str] = Field(default_factory=list)
+    # Older logs predate the field; the delivery gate refuses an event whose account
+    # is known and different, and a run without one keeps its legacy behaviour.
+    account: AccountId | None = None
 
     @model_validator(mode="after")
     def rejection_carries_a_reason(self) -> ApprovalEvent:
