@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import os
 import pathlib
@@ -129,9 +130,56 @@ def _check_shot_file(path: pathlib.Path, provider: str) -> ShotCheck:
     return check_shot(path, min_width=1, min_height=1)
 
 
+def _frame_geometry(frame: Any) -> tuple[int, int, int]:
+    """The frame's real shape, checked before a byte of it reaches ffmpeg."""
+    shape = getattr(frame, "shape", None)
+    if not shape or len(shape) != 3:
+        raise ShotError(
+            f"Reactor delivered a frame with shape {shape!r}; expected (height, width, channels)"
+        )
+    height, width, channels = (int(value) for value in shape)
+    dtype = getattr(frame, "dtype", None)
+    if dtype is not None and str(dtype) != "uint8":
+        raise ShotError(
+            f"Reactor delivered {width}x{height} frames of dtype {dtype}; rgb24 needs uint8"
+        )
+    if channels not in (3, 4):
+        raise ShotError(
+            f"Reactor delivered {width}x{height} frames with {channels} channels; "
+            "expected RGB (3) or RGBA (4)"
+        )
+    return height, width, channels
+
+
+def _frame_bytes(frame: Any, channels: int) -> bytes:
+    """rgb24 bytes; an RGBA frame loses its alpha channel."""
+    if channels == 3:
+        return frame.tobytes()
+    try:
+        return frame[..., :3].tobytes()
+    except TypeError as exc:
+        raise ShotError(
+            "Reactor delivered a 4-channel frame that cannot be sliced down to RGB; "
+            "expected a numpy array"
+        ) from exc
+
+
+def _stderr_tail(text: str, *, lines: int = 6, limit: int = 900) -> str:
+    picked = [line.strip() for line in text.splitlines() if line.strip()][-lines:]
+    return " | ".join(picked)[-limit:] or "(ffmpeg said nothing)"
+
+
 def _encode_frames(frames: Sequence[Any], output: pathlib.Path, *, fps: int) -> None:
-    """Pipe the session's video frames into one H.264 file."""
-    height, width = frames[0].shape[:2]
+    """Pipe the session's video frames into one H.264 file.
+
+    The SDK hands over whatever the track delivers: RGB or RGBA, uint8, and sometimes an
+    odd width or height. libx264 with yuv420p needs one fixed even frame size, so the
+    first frame decides the geometry, every later frame must match it, and ffmpeg pads
+    an odd size by a pixel instead of refusing the file.
+    """
+    if not frames:
+        raise ShotError("Encoding the shot needs at least one frame")
+    height, width, channels = _frame_geometry(frames[0])
     process = subprocess.Popen(
         [
             require_binary("ffmpeg"),
@@ -148,6 +196,8 @@ def _encode_frames(frames: Sequence[Any], output: pathlib.Path, *, fps: int) -> 
             str(fps),
             "-i",
             "-",
+            "-vf",
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
             "-c:v",
             "libx264",
             "-preset",
@@ -160,17 +210,41 @@ def _encode_frames(frames: Sequence[Any], output: pathlib.Path, *, fps: int) -> 
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
+    broken: BrokenPipeError | None = None
     try:
-        assert process.stdin is not None
-        for frame in frames:
-            process.stdin.write(frame.tobytes())
-        process.stdin.close()
+        try:
+            stdin = process.stdin
+            assert stdin is not None
+            for frame in frames:
+                shape = _frame_geometry(frame)
+                if shape != (height, width, channels):
+                    raise ShotError(
+                        f"Reactor changed the frame shape mid-shot: "
+                        f"{width}x{height}x{channels} then {shape[1]}x{shape[0]}x{shape[2]}; "
+                        "one shot needs one frame size"
+                    )
+                stdin.write(_frame_bytes(frame, channels))
+        except BrokenPipeError as exc:
+            # ffmpeg stopped reading; its stderr below says why.
+            broken = exc
+        finally:
+            with contextlib.suppress(OSError):
+                if process.stdin is not None:
+                    process.stdin.close()
         stderr = process.stderr.read().decode("utf-8", "replace") if process.stderr else ""
-        if process.wait() != 0:
-            raise ShotError(f"Encoding the shot failed: {stderr[-400:]}")
+        code = process.wait()
+        if code != 0 or broken is not None:
+            reason = f"exit {code}" if code != 0 else "the pipe closed early"
+            raise ShotError(
+                f"ffmpeg could not encode {len(frames)} frames of "
+                f"{width}x{height}x{channels} ({reason}): {_stderr_tail(stderr)}"
+            )
     finally:
         if process.poll() is None:
             process.kill()
+            process.wait()
+        if process.stderr is not None:
+            process.stderr.close()
 
 
 class SdkCaptureRunner:

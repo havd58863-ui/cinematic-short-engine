@@ -769,7 +769,10 @@ def _execute(
 
     def bind(stage: StageName) -> StageRunner:
         def runner(_output: pathlib.Path) -> StageOutcome:
-            outcome = _RUNNERS[stage](ctx)
+            try:
+                outcome = _RUNNERS[stage](ctx)
+            except Exception as exc:  # noqa: BLE001 - an escaping bug must still be recorded
+                outcome = _failed(stage, f"{type(exc).__name__}: {exc}")
             if outcome.result.status is StageStatus.FAILED and not request.offline:
                 _stage_failed_notice(ctx, stage, outcome)
             return outcome
