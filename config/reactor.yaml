@@ -12,6 +12,10 @@ api:
   api_version: "1"
 
 video:
+  # reactor-sdk 1.10.0 has no resolution or aspect control: the incoming track picks
+  # its own frame size (a real session delivered 1280x768 landscape), so the render
+  # stage fits what arrives into the 1080x1920 master. Asking a model for 768x1280
+  # needs a model command from its request_schema(), which only a live session shows.
   # Cheapest hosted video models first; the default must be one of the cheapest.
   # cost_per_minute_usd is the budget figure the run guard enforces (owner
   # figure, re-check on the model catalog page before a paid run).
