@@ -9,6 +9,7 @@ import pytest
 
 from engine.brain.gemini import (
     FALLBACK_MODEL,
+    MODEL_CHAIN,
     PRIMARY_MODEL,
     GeminiClient,
     GeminiWriterError,
@@ -95,19 +96,16 @@ def test_a_bad_request_or_bad_key_stops_at_the_first_model(stub_transport, statu
     assert client.telemetry == {}
 
 
-def test_a_second_quota_error_names_both_models(stub_transport) -> None:
+def test_an_exhausted_chain_names_every_model(stub_transport) -> None:
     stub = stub_transport(
-        [
-            TransportError("HTTP 429", status=429),
-            TransportError("HTTP 503", status=503),
-        ]
+        [TransportError(f"HTTP {status}", status=status) for status in (429, 503, 500, 503)]
     )
 
     with pytest.raises(GeminiWriterError) as caught:
         _client(stub).generate_json("write the script")
 
     message = str(caught.value)
-    assert PRIMARY_MODEL in message and FALLBACK_MODEL in message
+    assert all(model in message for model in MODEL_CHAIN)
     assert "429" in message and "503" in message
 
 

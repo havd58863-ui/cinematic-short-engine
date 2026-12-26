@@ -15,6 +15,7 @@ from typing import Any
 
 from pydantic import Field
 
+from engine.brain.guidance import load_guidance
 from engine.contracts import AccountId, StrictModel
 from engine.validation import (
     CrossAccountLeak,
@@ -46,6 +47,7 @@ def build_writing_prompt(
     constraints: ScriptConstraints,
     brief: str,
     issues: Sequence[str] = (),
+    guidance: str = "",
 ) -> str:
     low, high = constraints.total_words
     lines = [
@@ -60,6 +62,8 @@ def build_writing_prompt(
         lines.append(
             f"- {constraints.hook_field} must read in under {constraints.hook_max_words} words"
         )
+    if guidance:
+        lines.append(guidance)
     lines.append(f"Brief: {brief.strip()}")
     if issues:
         lines.append("Your previous answer was rejected. Fix every item and return the full object:")
@@ -104,6 +108,7 @@ class ScriptWriter:
         self._config_dir = config_dir
         self._constraints = load_script_constraints(self._account, config_dir=config_dir)
         self._leaks = load_account_leaks(self._account, config_dir)
+        self._guidance = load_guidance(self._account, config_dir)
         self._repair_attempts = repair_attempts
 
     @property
@@ -119,6 +124,7 @@ class ScriptWriter:
                 constraints=self._constraints,
                 brief=brief,
                 issues=issues,
+                guidance=self._guidance,
             )
             script = self._client.generate_json(prompt).payload
             report = validate_script(script, self._constraints, forbidden_terms=self._leaks)
