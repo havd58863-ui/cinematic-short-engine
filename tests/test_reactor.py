@@ -1,6 +1,7 @@
 """Reactor economy mode: cheapest model, one pinned session, always closed."""
 
 import base64
+import json
 import pathlib
 import sys
 
@@ -462,6 +463,23 @@ def test_only_the_image_model_names_a_reference_limit(stub_transport, tmp_path: 
     assert provider.model_for(_request(tmp_path)) == "reactor/longlive-v2"
 
 
+def _quota_refusal(*, retry_after: float | None = 7) -> TransportError:
+    body = {
+        "error": "quota_exceeded",
+        "message": "GPU minutes for this billing period are used up",
+        "reason": "monthly_quota",
+        "quota_type": "gpu_minutes",
+        "limit": 60,
+        "current": 60,
+    }
+    return TransportError(
+        f"POST {API}/sessions failed: HTTP 429 Too Many Requests: {json.dumps(body)}",
+        status=429,
+        body=json.dumps(body),
+        retry_after=retry_after,
+    )
+
+
 def test_a_rate_limited_token_stops_before_a_session_is_created(
     stub_transport, tmp_path: pathlib.Path
 ) -> None:
@@ -475,11 +493,113 @@ def test_a_rate_limited_token_stops_before_a_session_is_created(
     assert provider.spent_usd == 0.0
 
 
-def test_a_payment_refusal_stops_the_run_at_once(stub_transport, tmp_path: pathlib.Path) -> None:
-    stub = stub_transport([TransportError("402 payment required")])
-    provider = _provider(stub)
+def test_a_rate_limited_session_reports_the_body_and_retry_after(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    sleeps: list[float] = []
+    stub = stub_transport([_happy_responses()[0], _quota_refusal(), _quota_refusal(), _quota_refusal()])
+    provider = _provider(stub, sleep=sleeps.append)
 
-    with pytest.raises(ShotError, match="402"):
+    with pytest.raises(ShotError) as caught:
         provider.generate(_request(tmp_path))
 
+    message = str(caught.value)
+    for expected in (
+        "429",
+        "error=quota_exceeded",
+        "GPU minutes for this billing period are used up",
+        "reason=monthly_quota",
+        "quota_type=gpu_minutes",
+        "limit=60",
+        "current=60",
+        "Retry-After 7s",
+        "all 3 session attempts",
+    ):
+        assert expected in message
+    assert sleeps == [7.0, 7.0]
+    assert [call["url"] for call in stub.calls] == [f"{API}/tokens"] + [f"{API}/sessions"] * 3
+    assert provider.spent_usd == 0.0
+
+
+def test_a_rate_limited_session_succeeds_on_the_second_attempt(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    sleeps: list[float] = []
+    token, _, _ = _happy_responses()
+    stub = stub_transport([token, _quota_refusal(retry_after=3), {"session_id": "sess-1"}, {}])
+    provider = _provider(stub, sleep=sleeps.append)
+
+    result = provider.generate(_request(tmp_path))
+
+    assert result.model == "reactor/longlive-v2"
+    assert sleeps == [3.0]
+    assert [call["url"] for call in stub.calls] == [
+        f"{API}/tokens",
+        f"{API}/sessions",
+        f"{API}/sessions",
+        f"{API}/sessions/sess-1",
+    ]
+    assert provider.spent_usd == pytest.approx(0.0034)
+
+
+def test_the_retry_after_wait_is_capped_at_a_minute(stub_transport, tmp_path: pathlib.Path) -> None:
+    sleeps: list[float] = []
+    token, _, _ = _happy_responses()
+    stub = stub_transport([token, _quota_refusal(retry_after=900), {"session_id": "sess-1"}, {}])
+    provider = _provider(stub, sleep=sleeps.append)
+
+    provider.generate(_request(tmp_path))
+
+    assert sleeps == [60.0]
+
+
+def test_a_429_without_retry_after_grows_a_bounded_backoff(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    sleeps: list[float] = []
+    token, _, _ = _happy_responses()
+    stub = stub_transport([token, *[_quota_refusal(retry_after=None) for _ in range(3)]])
+    provider = _provider(stub, sleep=sleeps.append)
+
+    with pytest.raises(ShotError, match="no Retry-After header"):
+        provider.generate(_request(tmp_path))
+
+    assert sleeps == [2.0, 4.0]
+
+
+def test_a_payment_refusal_stops_the_run_at_once(stub_transport, tmp_path: pathlib.Path) -> None:
+    sleeps: list[float] = []
+    stub = stub_transport(
+        [
+            TransportError(
+                "402 payment required",
+                status=402,
+                body='{"message": "balance is empty", "reason": "insufficient_funds"}',
+            )
+        ]
+    )
+    provider = _provider(stub, sleep=sleeps.append)
+
+    with pytest.raises(ShotError) as caught:
+        provider.generate(_request(tmp_path))
+
+    message = str(caught.value)
+    assert "402" in message and "balance is empty" in message
     assert len(stub.calls) == 1
+    assert sleeps == []
+
+
+def test_a_credential_refusal_stops_without_a_retry(stub_transport, tmp_path: pathlib.Path) -> None:
+    sleeps: list[float] = []
+    stub = stub_transport(
+        [TransportError("401 Unauthorized", status=401, body='{"message": "key revoked"}')]
+    )
+    provider = _provider(stub, sleep=sleeps.append)
+
+    with pytest.raises(ShotError) as caught:
+        provider.generate(_request(tmp_path))
+
+    message = str(caught.value)
+    assert "401" in message and "credentials" in message and "key revoked" in message
+    assert len(stub.calls) == 1
+    assert sleeps == []

@@ -203,9 +203,13 @@ def test_script_text_flattens_every_field() -> None:
 
 def test_the_transport_keeps_the_http_status_and_the_error_body(monkeypatch) -> None:
     body = b'{"success":false,"errors":[{"code":5006,"message":"daily quota exceeded"}]}'
+    headers = {"Retry-After": "30"}
 
     def refuse(request, timeout):
-        raise urllib.error.HTTPError(request.full_url, 429, "Too Many Requests", {}, io.BytesIO(body))
+        error = urllib.error.HTTPError(
+            request.full_url, 429, "Too Many Requests", headers, io.BytesIO(body)
+        )
+        raise error
 
     monkeypatch.setattr(transport_module.urllib.request, "urlopen", refuse)
 
@@ -214,6 +218,27 @@ def test_the_transport_keeps_the_http_status_and_the_error_body(monkeypatch) -> 
 
     assert caught.value.status == 429
     assert "daily quota exceeded" in str(caught.value)
+    assert caught.value.body is not None and "daily quota exceeded" in caught.value.body
+    assert caught.value.retry_after == 30.0
+
+
+def test_a_retry_after_the_transport_cannot_read_is_left_to_the_caller(monkeypatch) -> None:
+    def refuse(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            429,
+            "Too Many Requests",
+            {"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"},
+            io.BytesIO(b"{}"),
+        )
+
+    monkeypatch.setattr(transport_module.urllib.request, "urlopen", refuse)
+
+    with pytest.raises(TransportError) as caught:
+        UrllibTransport().request_json("POST", "https://example.test/run", {}, timeout=5)
+
+    assert caught.value.retry_after is None
+    assert caught.value.body == "{}"
 
 
 def test_the_prepared_client_replays_the_script_file(tmp_path) -> None:
