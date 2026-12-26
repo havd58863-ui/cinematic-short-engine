@@ -38,6 +38,8 @@ video:
   reference_model: reactor/helios
 
 session:
+  # A 429 that refuses session creation retries up to 3 times, waiting for
+  # Retry-After (capped at 60 s), because no session exists yet and no GPU bills.
   # One token, one session: a second shot must mint a new token, so a leaked or
   # cached session cannot quietly start more GPU time.
   max_sessions_per_token: 1

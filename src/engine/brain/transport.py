@@ -16,9 +16,18 @@ from typing import Any, Protocol
 class TransportError(RuntimeError):
     """A network call failed; callers decide whether to retry."""
 
-    def __init__(self, message: str, *, status: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        body: str | None = None,
+        retry_after: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.body = body
+        self.retry_after = retry_after
 
 
 class Transport(Protocol):
@@ -55,9 +64,20 @@ class Transport(Protocol):
 def _http_detail(error: urllib.error.HTTPError) -> str:
     """The body of a failed response, which is where the API explains itself."""
     try:
-        return error.read()[:400].decode("utf-8", "replace").strip() or "(empty body)"
+        return error.read()[:4000].decode("utf-8", "replace").strip() or "(empty body)"
     except Exception:  # noqa: BLE001 - a body we cannot read must not mask the status
         return "(unreadable body)"
+
+
+def _retry_after_seconds(raw: str | None) -> float | None:
+    """`Retry-After` in seconds; an HTTP-date is left to the caller's own backoff."""
+    if raw is None:
+        return None
+    try:
+        seconds = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds >= 0 else None
 
 
 class UrllibTransport:
@@ -119,9 +139,14 @@ class UrllibTransport:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return response.read()
         except urllib.error.HTTPError as exc:
+            detail = _http_detail(exc)
             raise TransportError(
-                f"{method} {url} failed: HTTP {exc.code} {exc.reason}: {_http_detail(exc)}",
+                f"{method} {url} failed: HTTP {exc.code} {exc.reason}: {detail[:400]}",
                 status=exc.code,
+                body=detail,
+                retry_after=_retry_after_seconds(
+                    exc.headers.get("Retry-After") if exc.headers else None
+                ),
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise TransportError(f"{method} {url} failed: {exc}") from exc

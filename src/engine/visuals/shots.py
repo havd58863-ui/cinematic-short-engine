@@ -25,12 +25,13 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import json
 import os
 import pathlib
 import re
 import subprocess
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
 from pydantic import Field
@@ -43,6 +44,11 @@ from engine.visuals.checks import ShotCheck, check_shot
 from engine.visuals.upscale import UpscaleResult
 
 REACTOR_API_KEY_ENV = "REACTOR_API_KEY"
+RATE_LIMIT_STATUS = 429
+SESSION_ATTEMPTS = 3
+RETRY_AFTER_CAP = 60.0
+RETRY_BACKOFF_SECONDS = 2.0
+REFUSAL_FIELDS = ("error", "message", "reason", "quota_type", "limit", "current")
 REACTOR_BASE_URL_ENV = "REACTOR_BASE_URL"
 MIN_SHOT_BYTES = 1024
 MAX_REFERENCES = 9
@@ -104,19 +110,78 @@ def _already_ended(message: str) -> bool:
     return re.search(r"\b(404|409)\b", message) is not None
 
 
+def _refusal_detail(exc: Exception) -> str:
+    """The fields a refusal explains itself with, read from the body the API sent."""
+    body = getattr(exc, "body", None)
+    parsed: Any = None
+    if body:
+        with contextlib.suppress(json.JSONDecodeError, TypeError):
+            parsed = json.loads(body)
+    if isinstance(parsed, Mapping):
+        fields = dict(parsed)
+        nested = fields.get("error")
+        if isinstance(nested, Mapping):
+            fields = {**fields, **nested}
+        explained = [
+            f"{name}={fields[name]}"
+            for name in REFUSAL_FIELDS
+            if fields.get(name) not in (None, "", {}, [])
+        ]
+        if explained:
+            return ", ".join(explained)
+    text = " ".join(str(body or "").split())
+    return text[:400] or "the API sent no explanation"
+
+
+def _retry_after(exc: Exception) -> float | None:
+    value = getattr(exc, "retry_after", None)
+    if isinstance(value, int | float) and value >= 0:
+        return float(value)
+    return None
+
+
+def _retry_hint(exc: Exception) -> str:
+    asked = _retry_after(exc)
+    return f"Retry-After {asked:.0f}s" if asked is not None else "no Retry-After header"
+
+
+def _is_rate_limit(exc: Exception) -> bool:
+    return getattr(exc, "status", None) == RATE_LIMIT_STATUS or bool(
+        re.search(r"\b429\b", str(exc))
+    )
+
+
+def _retry_delay(exc: Exception, attempt: int) -> float:
+    """Wait what the server asked for, never longer than the cap, else grow the backoff."""
+    asked = _retry_after(exc)
+    if asked is not None:
+        return min(asked, RETRY_AFTER_CAP)
+    return min(RETRY_BACKOFF_SECONDS * attempt, RETRY_AFTER_CAP)
+
+
+def _rate_limited(slug: str, exc: Exception, *, attempts: int = 1) -> ShotError:
+    when = "on the first attempt" if attempts == 1 else f"after all {attempts} session attempts"
+    return ShotError(
+        f"Reactor refused {slug} with 429 (rate limit) {when}, "
+        f"{_retry_hint(exc)}: {_refusal_detail(exc)}"
+    )
+
+
 def _budget_or_quota_error(slug: str, exc: Exception) -> Exception:
-    """Payment and rate answers stop the run at once instead of being retried."""
+    """Payment, credential and rate answers that no retry can fix stop the run at once."""
     status = getattr(exc, "status", None)
     message = str(exc)
     if status == 402 or re.search(r"\b402\b", message):
         return ShotError(
             f"Reactor refused {slug} with 402 (payment required); stopping before any more "
-            "GPU time is billed"
+            f"GPU time is billed: {_refusal_detail(exc)}"
         )
-    if status == 429 or re.search(r"\b429\b", message):
+    if _is_rate_limit(exc):
+        return _rate_limited(slug, exc)
+    if status in (401, 403) or re.search(r"\b(401|403)\b", message):
         return ShotError(
-            f"Reactor refused {slug} with 429 (rate limit); stopping instead of retrying a "
-            "billing endpoint"
+            f"Reactor refused {slug} with {status or '401/403'} (credentials): "
+            f"{_refusal_detail(exc)}"
         )
     return exc
 
@@ -375,6 +440,7 @@ class ReactorProvider:
         capture: CaptureRunner | None = None,
         model: str | None = None,
         timeout: float = 120.0,
+        sleep: Callable[[float], None] | None = None,
     ) -> None:
         self._config = load_reactor_config(config_dir)
         self._transport = transport or UrllibTransport()
@@ -382,6 +448,7 @@ class ReactorProvider:
         self._timeout = timeout
         self._model = self._known_model(model or self._config["default_model"])
         self._capture = capture or SdkCaptureRunner()
+        self._sleep = sleep or time.sleep
         self._spent_usd = 0.0
 
     def _known_model(self, slug: str) -> str:
@@ -498,6 +565,22 @@ class ReactorProvider:
             raise ShotError("Reactor /sessions returned no session_id")
         return session_id
 
+    def _start_session_with_retry(self, slug: str, token: str) -> str:
+        """A 429 on session creation is free to retry: no session exists, so no GPU bills."""
+        waited = 0.0
+        for attempt in range(1, SESSION_ATTEMPTS + 1):
+            try:
+                return self._start_session(slug, token)
+            except TransportError as exc:
+                if not _is_rate_limit(exc):
+                    raise
+                if attempt == SESSION_ATTEMPTS:
+                    raise _rate_limited(slug, exc, attempts=attempt) from exc
+                delay = _retry_delay(exc, attempt)
+                self._sleep(delay)
+                waited += delay
+        raise ShotError(f"Reactor refused {slug} after {waited:.0f}s of waiting")
+
     def _end_session(self, session_id: str, token: str) -> None:
         """End the session; a session the SDK already closed counts as ended."""
         url = f"{self._base_url()}{self._config['api']['sessions_path']}/{session_id}"
@@ -531,7 +614,7 @@ class ReactorProvider:
 
         try:
             token = self._mint_session_token(slug)
-            session_id = self._start_session(slug, token)
+            session_id = self._start_session_with_retry(slug, token)
         except TransportError as exc:
             raise _budget_or_quota_error(slug, exc) from exc
         failure: Exception | None = None
