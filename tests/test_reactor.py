@@ -379,6 +379,29 @@ def test_the_sdk_runner_adopts_the_session_and_encodes_frames(tmp_path: pathlib.
     assert (probe.width, probe.height) == (48, 28)
 
 
+def test_the_sdk_runner_creates_the_shot_directory_it_writes_into(
+    tmp_path: pathlib.Path,
+) -> None:
+    output = tmp_path / "run" / "shots" / "shot_01_hook.mp4"
+    runner = SdkCaptureRunner(reactor_class=FakeReactor, fps=30, grace_seconds=5.0)
+
+    runner.capture(
+        session_id="sess-1",
+        jwt="jwt-1",
+        model="reactor/helios",
+        prompt=PROMPT,
+        prompt_command="set_prompt",
+        start_command="start",
+        references=[],
+        seconds=0.2,
+        output=output,
+        max_session_seconds=90,
+    )
+
+    assert output.is_file()
+    assert (probe_media(output).width, probe_media(output).height) == (48, 28)
+
+
 def test_the_sdk_runner_names_the_missing_dependency(monkeypatch, tmp_path: pathlib.Path) -> None:
     monkeypatch.setitem(sys.modules, "reactor_sdk", None)
 

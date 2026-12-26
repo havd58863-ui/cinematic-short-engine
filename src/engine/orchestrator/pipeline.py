@@ -406,6 +406,7 @@ def _stage_generation(ctx: PipelineContext) -> StageOutcome:
         except (ReferenceError, MediaError) as exc:
             return _failed(stage, f"references failed: {exc}")
 
+    (ctx.output / SHOTS_DIR).mkdir(parents=True, exist_ok=True)
     results = []
     upscaled = 0
     for shot in storyboard.shots:

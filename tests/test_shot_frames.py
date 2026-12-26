@@ -150,6 +150,19 @@ def test_no_frames_is_an_error_not_an_index_error(tmp_path: pathlib.Path) -> Non
         _encode_frames([], tmp_path / "shot.mp4", fps=30)
 
 
+def test_a_missing_output_directory_is_created_before_ffmpeg(
+    tmp_path: pathlib.Path, ffmpeg_binary: str
+) -> None:
+    output = tmp_path / "runs" / "live-8" / "shots" / "shot_01_hook.mp4"
+    assert not output.parent.exists()
+
+    _encode_frames(_frames(4, height=32, width=48), output, fps=30)
+
+    assert output.is_file()
+    probe = probe_media(output)
+    assert (probe.width, probe.height) == (48, 32)
+
+
 class _BrokenShotProvider:
     """A capture that fails the way the first live run did."""
 

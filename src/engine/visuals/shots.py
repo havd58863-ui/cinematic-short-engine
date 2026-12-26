@@ -180,6 +180,9 @@ def _encode_frames(frames: Sequence[Any], output: pathlib.Path, *, fps: int) -> 
     if not frames:
         raise ShotError("Encoding the shot needs at least one frame")
     height, width, channels = _frame_geometry(frames[0])
+    # A live run writes into runs/<id>/shots/, which the capture never created:
+    # ffmpeg then failed with "No such file or directory" instead of a video.
+    output.parent.mkdir(parents=True, exist_ok=True)
     process = subprocess.Popen(
         [
             require_binary("ffmpeg"),
@@ -523,6 +526,8 @@ class ReactorProvider:
         model_config = self._config["models"][slug]
         self.api_key()
         references, skipped, warnings = self._billed_references(slug, request)
+        # Any capture runner may write the file itself, so the directory exists first.
+        request.output_path.parent.mkdir(parents=True, exist_ok=True)
 
         try:
             token = self._mint_session_token(slug)

@@ -177,6 +177,32 @@ def test_a_black_shot_stops_the_generation_stage(tmp_path: pathlib.Path) -> None
     assert not (tmp_path / "run" / "final.mp4").exists()
 
 
+class _DirectoryWatcher:
+    """Refuses a shot whose output directory the stage did not create first."""
+
+    def __init__(self) -> None:
+        self._inner = StubShotProvider()
+        self.name = self._inner.name
+        self.parents_existed: list[bool] = []
+
+    def generate(self, request):
+        self.parents_existed.append(request.output_path.parent.is_dir())
+        return self._inner.generate(request)
+
+
+def test_the_generation_stage_creates_the_shot_directory_first(
+    tmp_path: pathlib.Path,
+) -> None:
+    watcher = _DirectoryWatcher()
+
+    result = run_pipeline(_request(tmp_path), shots=watcher)
+
+    assert result["ok"] is True, result.get("error")
+    assert watcher.parents_existed
+    assert all(watcher.parents_existed)
+    assert (tmp_path / "run" / "shots").is_dir()
+
+
 def test_offline_run_needs_no_keys(tmp_path: pathlib.Path, monkeypatch) -> None:
     for name in (
         "GEMINI_API_KEY",
