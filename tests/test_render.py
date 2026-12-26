@@ -96,6 +96,30 @@ def test_render_produces_a_master_that_passes_the_gates(
     assert report.ok, report.failures
 
 
+def test_the_master_caps_the_bitrate_under_telegrams_upload_limit(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, make_tone: Callable[..., pathlib.Path]
+) -> None:
+    request = SliceRequest(output_dir=tmp_path, duration_seconds=5.0)
+    edl, _, cues = demo_direction(request)
+    audio = make_tone(tmp_path / "voice.wav", 5.0)
+    output = tmp_path / "final.mp4"
+    commands: list[list[str]] = []
+
+    def record(command, cwd=None):
+        commands.append(list(command))
+        output.write_bytes(b"a master ffmpeg would have written")
+
+    monkeypatch.setattr("engine.edit.render.run_media_command", record)
+
+    render_edl(edl, cues, audio, output, preset="ultrafast")
+
+    command = commands[-1]
+    assert command.count("-maxrate") == 1
+    assert command.count("-bufsize") == 1
+    assert command[command.index("-maxrate") + 1] == "3500k"
+    assert command[command.index("-bufsize") + 1] == "7000k"
+
+
 def _element(
     kind: str,
     name: str,

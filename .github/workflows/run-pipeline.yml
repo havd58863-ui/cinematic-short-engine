@@ -18,9 +18,9 @@ on:
         type: choice
         options: [offline, live]
       duration:
-        description: "Clip length in seconds (5-8)"
+        description: "publish = 70-90 s; 5-8 = test clip"
         required: true
-        default: "6"
+        default: publish
         type: string
       brief:
         description: "Story brief for the writing stage (blank = account default)"
@@ -88,8 +88,8 @@ jobs:
         run: |
           set -eu
           case "$INPUT_DURATION" in
-            5|6|7|8) ;;
-            *) echo "::error::duration must be 5, 6, 7 or 8 seconds"; exit 1 ;;
+            publish|5|6|7|8) ;;
+            *) echo "::error::duration must be 5, 6, 7 or 8 seconds (test clip), or publish"; exit 1 ;;
           esac
           account_slug="${INPUT_ACCOUNT//_/-}"
           run_id="${INPUT_RUN_ID:-gh-${account_slug}-${INPUT_MODE}-${GITHUB_RUN_NUMBER}}"
@@ -192,7 +192,9 @@ jobs:
           set +e
           mkdir -p "$RUN_DIR"
           args=(run-pipeline --json --account "$ACCOUNT" --run-id "$RUN_ID")
-          args+=(--duration "$DURATION" --upscaler "$UPSCALER" --script-mode "$SCRIPT_MODE")
+          args+=(--upscaler "$UPSCALER" --script-mode "$SCRIPT_MODE")
+          # publish follows the mastered narration (70-90 s); only a test clip passes seconds.
+          [ "$DURATION" != "publish" ] && args+=(--duration "$DURATION")
           [ -n "$SCRIPT_FILE" ] && args+=(--script-file "$SCRIPT_FILE")
           [ "$MODE" = "live" ] && args+=(--live)
           [ "$ALLOW_FALLBACK" = "true" ] && args+=(--allow-fallback)
@@ -231,6 +233,7 @@ jobs:
             ${{ env.RUN_DIR || 'runs/manual-run' }}/events.jsonl
             ${{ env.RUN_DIR || 'runs/manual-run' }}/status.json
             ${{ env.RUN_DIR || 'runs/manual-run' }}/quality.json
+            ${{ env.RUN_DIR || 'runs/manual-run' }}/final.mp4
             ${{ runner.temp }}/pipeline.log
           if-no-files-found: warn
           retention-days: 14

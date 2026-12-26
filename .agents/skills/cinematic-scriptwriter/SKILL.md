@@ -11,11 +11,11 @@ Scripts are English only. `config/writing_gate.yaml` and `config/accounts/*.yaml
 
 | Profile | Spoken words | Use | Accepted by the engine |
 |---|---|---|---|
-| `engine` (default) | psychology 150-230, storytelling 190-300 | pipeline runs | yes |
+| `engine` (default) | psychology 155-200, storytelling 190-225 | pipeline runs (about 70-90 s of narration) | yes |
 | `test` | 12-20 (about 5-8 s) | hook experiments | no |
 | `short` | 70-150 (about 30-60 s) | manual publishing drafts | no |
 
-`run-pipeline --duration` accepts 5-8 only and does not shorten the script. Never feed a `test` or `short` draft to the engine. If asked for a 30-60 s pipeline video, say the engine has no such profile yet.
+`run-pipeline` publishes at the narration length by default (70-90 s) and takes no duration flag for that. `--duration 5-8` (workflow value `5`, `6`, `7` or `8`) builds a test clip from the same script; it never shortens the script. Never feed a `test` or `short` draft to the engine, and say the engine has no 30-60 s profile if asked for one.
 
 ## Workflow
 
