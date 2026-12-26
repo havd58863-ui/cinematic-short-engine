@@ -120,7 +120,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Defaults to <account>-local, so the two accounts never share a run directory",
     )
     pipeline.add_argument("--brief", default=None, help="Story brief for the writing stage")
-    pipeline.add_argument("--duration", type=float, default=6.0, help="Seconds, 5-8")
+    pipeline.add_argument(
+        "--duration",
+        type=float,
+        default=None,
+        help="Test clip of 5-8 s; omit to publish at the narration length (70-90 s)",
+    )
     pipeline.add_argument(
         "--live",
         action="store_true",

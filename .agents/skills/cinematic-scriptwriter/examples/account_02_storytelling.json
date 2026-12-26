@@ -1,0 +1,20 @@
+{
+  "account": "account_02_storytelling",
+  "title": "The Ten Year Return",
+  "world": "library",
+  "hero_shot": "Open volume under a brass lamp beside two steaming cups",
+  "cold_open": "The book came back again. Ten years late, and exactly on time.",
+  "question": "Who keeps a library book for a decade and never grows a day older?",
+  "journey": "Clara had worked at the front desk long enough to stop believing in coincidences. She found the first stamp in an old ledger, then another, then four more, each one ten winters apart. The signature never changed. So on the next return day she waited between the shelves with a lamp and a cold cup of tea, listening to the rain, until the little bell above the door gave a single shy ring.",
+  "discovery": "The reader was a young man in a soaked brown coat. He set the book down gently and opened the back cover. Inside were tiny pencil marks, one for every visit, and beside the first one, her mother’s handwriting.",
+  "emotional_turn": "Her mother had run this desk before her. She had written, keep it as long as you need, and come back when you remember why it mattered. He looked up. He had never managed to stop remembering.",
+  "payoff": "Clara took the stamp her mother used and pressed a new date on the card. This time she left the line for the return blank. He smiled, tucked the book under his arm, and stayed for tea.",
+  "after_image": "Outside, the rain stopped. On the desk, the book lay open.",
+  "on_screen_text": ["Ten years late. On time.", "Her mother knew", "No return date"],
+  "visual_prompts": [
+    {"beat": "cold_open", "visual_prompt": "Old library desk on a rainy evening, worn green book, golden lamp light"},
+    {"beat": "discovery", "visual_prompt": "Young man in a soaked brown coat opening the book, librarian with grey cardigan beside him"},
+    {"beat": "after_image", "visual_prompt": "The same worn green book open on the desk, rain ending outside the window"}
+  ],
+  "self_review": {"framework": "PASTOR", "triggers": ["contrast", "question"], "weakest_beat": "journey", "fix_applied": "Added the ledger clue"}
+}

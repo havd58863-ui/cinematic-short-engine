@@ -87,6 +87,8 @@ def test_every_requested_input_exists_with_a_safe_default(workflow: dict) -> Non
     assert inputs["script_mode"]["options"] == ["stub", "gemini", "ollama", "file"]
     assert inputs["script_mode"]["default"] == "stub"
     assert inputs["script_file"]["default"] == ""
+    assert inputs["duration"]["default"] == "publish"
+    assert inputs["duration"]["description"] == "publish = 70-90 s; 5-8 = test clip"
 
 
 def test_runs_are_serialized_per_account_without_cancelling(workflow: dict) -> None:
@@ -105,7 +107,7 @@ def test_the_default_run_id_passes_the_check_for_every_account(
     workflow: dict, tmp_path: pathlib.Path, account: str
 ) -> None:
     result = _resolve(
-        workflow, tmp_path, account=account, mode="offline", duration="6", run_id=""
+        workflow, tmp_path, account=account, mode="offline", duration="publish", run_id=""
     )
 
     assert result.returncode == 0, result.stderr
@@ -151,8 +153,8 @@ def test_an_invalid_run_id_is_refused(
     assert (tmp_path / "github_env").read_text(encoding="utf-8") == ""
 
 
-@pytest.mark.parametrize("duration", ["4", "9", "", "six", "6.5"])
-def test_a_duration_outside_five_to_eight_is_refused(
+@pytest.mark.parametrize("duration", ["4", "9", "", "six", "6.5", "Publish", "60"])
+def test_a_duration_that_is_neither_publish_nor_a_test_clip_is_refused(
     workflow: dict, tmp_path: pathlib.Path, duration: str
 ) -> None:
     result = _resolve(
@@ -160,7 +162,27 @@ def test_a_duration_outside_five_to_eight_is_refused(
     )
 
     assert result.returncode == 1
-    assert "duration must be 5, 6, 7 or 8 seconds" in result.stdout + result.stderr
+    assert (
+        "duration must be 5, 6, 7 or 8 seconds (test clip), or publish"
+        in result.stdout + result.stderr
+    )
+
+
+def test_a_publish_run_passes_the_input_check(workflow: dict, tmp_path: pathlib.Path) -> None:
+    result = _resolve(
+        workflow, tmp_path, account=ACCOUNTS[0], mode="offline", duration="publish", run_id=""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert _resolved(tmp_path / "github_env")["RUN_DIR"] == "runs/gh-account-01-psychology-offline-7"
+
+
+def test_only_a_test_clip_passes_a_duration_to_the_container(workflow: dict) -> None:
+    script = _step(workflow, "Run the pipeline in the core image")["run"]
+
+    assert '[ "$DURATION" != "publish" ] && args+=(--duration "$DURATION")' in script
+    duration_lines = [line for line in script.splitlines() if "--duration" in line]
+    assert len(duration_lines) == 1
 
 
 def test_the_offline_run_gets_no_network_and_no_secrets(workflow: dict) -> None:
@@ -215,7 +237,7 @@ def test_the_run_outputs_are_uploaded_even_after_a_failure(workflow: dict) -> No
 
     assert upload["if"] == "always()"
     assert upload["uses"].startswith("actions/upload-artifact@")
-    for name in ("run_manifest.json", "events.jsonl", "status.json", "quality.json"):
+    for name in ("run_manifest.json", "events.jsonl", "status.json", "quality.json", "final.mp4"):
         assert name in upload["with"]["path"]
 
 
@@ -225,7 +247,8 @@ def test_the_artifact_paths_never_collapse_to_the_filesystem_root(workflow: dict
 
     assert all(not path.startswith("/") for path in paths)
     run_files = [path for path in paths if not path.startswith("${{ runner.temp }}")]
-    assert len(run_files) == 4
+    assert len(run_files) == 5
+    assert "${{ env.RUN_DIR || 'runs/manual-run' }}/final.mp4" in run_files
     for path in run_files:
         assert path.startswith("${{ env.RUN_DIR || 'runs/manual-run' }}/")
     assert upload["with"]["name"] == "run-${{ env.RUN_ID || 'manual-run' }}"

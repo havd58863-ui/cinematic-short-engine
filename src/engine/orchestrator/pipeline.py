@@ -55,6 +55,13 @@ from engine.contracts import (
 )
 from engine.edit.render import MediaError, render_edl
 from engine.lock import RunLockedError, run_lock
+from engine.orchestrator.timing import (
+    estimate_seconds,
+    fit_to_publish_range,
+    publish_cut,
+    sanitize,
+    test_clip,
+)
 from engine.preflight import PreflightError, check_live_secrets
 from engine.qa.gates import run_quality_gates
 from engine.stages import (
@@ -104,7 +111,6 @@ SHOTS_DIR = "shots"
 VIDEO_NAME = "final.mp4"
 QUALITY_NAME = "quality.json"
 DELIVERY_NAME = "delivery.json"
-SHOT_COUNT = 3
 
 STAGES: tuple[StageName, ...] = (
     StageName.SCRIPT,
@@ -131,7 +137,8 @@ class PipelineRequest(StrictModel):
         min_length=8,
         max_length=4000,
     )
-    duration_seconds: float = Field(default=6.0, ge=5, le=8)
+    # None = publish run that follows the 70-90 s narration; 5-8 = technical test clip.
+    duration_seconds: float | None = Field(default=None, ge=5, le=8)
     offline: bool = True
     allow_fallback: bool = False
     approval: str = Field(default="approved", pattern="^(approved|rejected)$")
@@ -182,11 +189,6 @@ def _read_cues(path: pathlib.Path) -> list[SubtitleCue]:
 
 def _write_json(path: pathlib.Path, payload: Any) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-
-def _sanitize(text: str, limit: int = 180) -> str:
-    cleaned = " ".join(str(text).replace("{", " ").replace("}", " ").replace("\\", " ").split())
-    return cleaned[:limit] or "The line continues without words."
 
 
 def _gemini_key_available() -> bool:
@@ -273,66 +275,80 @@ def _stage_script(ctx: PipelineContext) -> StageOutcome:
     )
 
 
-def _stage_direction(ctx: PipelineContext) -> StageOutcome:
-    stage = StageName.DIRECTION
-    script = _read_json(ctx.output / SCRIPT_NAME)
-    beats = _beat_fields(ctx.request.account)
-    total = ctx.request.duration_seconds
-    segment = round(total / SHOT_COUNT, 3)
-    durations = [segment, segment, round(total - 2 * segment, 3)]
+def _spoken_text(script: Mapping[str, Any], account: AccountId) -> str:
+    spoken = load_script_constraints(account).spoken_fields
+    return " ".join(sanitize(script.get(field, ""), limit=2000) for field in spoken).strip()
 
-    shots, elements, cues = [], [], []
-    start = 0.0
-    for index, beat in enumerate(beats):
-        text = _sanitize(script.get(beat, ""))
-        shot_id = f"shot_{index + 1:02d}_{beat}"
+
+def _write_direction(ctx: PipelineContext, total: float) -> tuple[list[str], int, int]:
+    """Write storyboard, EDL and cues for a timeline of `total` seconds."""
+    account = ctx.request.account
+    script = _read_json(ctx.output / SCRIPT_NAME)
+    if ctx.request.duration_seconds is None:
+        fields = load_script_constraints(account).spoken_fields
+        plan, captions = publish_cut(script, fields, total)
+    else:
+        plan, captions = test_clip(script, _beat_fields(account), total)
+
+    shots, elements = [], []
+    for index, shot in enumerate(plan):
         shots.append(
             StoryboardShot(
-                index=index,
-                name=shot_id,
-                prompt=f"{beat.replace('_', ' ')} beat: {text}",
-                duration_seconds=durations[index],
+                index=index, name=shot.name, prompt=shot.prompt, duration_seconds=shot.duration
             )
         )
+        path = ctx.output / SHOTS_DIR / f"{shot.name}.mp4"
         elements.append(
             ElementDecision(
                 kind=ElementKind.VIDEO,
-                name=shot_id,
-                why=f"Carries the {beat.replace('_', ' ')} beat with its own generated frame.",
-                narrative_function=beat,
-                start_seconds=round(start, 3),
-                duration_seconds=durations[index],
-                parameters={"path": str(ctx.output / SHOTS_DIR / f"{shot_id}.mp4"), "fit": "cover"},
+                name=shot.name,
+                why=f"Carries the {shot.beat.replace('_', ' ')} beat with its own generated frame.",
+                narrative_function=shot.beat,
+                start_seconds=shot.start,
+                duration_seconds=shot.duration,
+                parameters={"path": str(path), "fit": "cover"},
             )
         )
-        cues.append(
-            SubtitleCue(
-                index=index,
-                start_seconds=round(start + 0.2, 3),
-                end_seconds=round(start + durations[index] - 0.2, 3),
-                text=text,
-            )
-        )
-        start += durations[index]
+    cues = [
+        SubtitleCue(index=index, start_seconds=cap.start, end_seconds=cap.end, text=cap.text)
+        for index, cap in enumerate(captions)
+    ]
 
     storyboard = Storyboard(
-        account=ctx.request.account,
+        account=account,
         shots=shots,
-        continuity_notes="One generated shot per beat, cut in order with no gaps.",
+        continuity_notes="Generated shots follow the narration, cut in order with no gaps.",
     )
+    last = plan[-1]
     edl = EDL(
-        account=ctx.request.account, elements=elements, total_duration_seconds=round(total, 3)
+        account=account,
+        elements=elements,
+        total_duration_seconds=round(last.start + last.duration, 3),
     )
     _write_json(ctx.output / STORYBOARD_NAME, storyboard.model_dump(mode="json"))
     _write_json(ctx.output / EDL_NAME, edl.model_dump(mode="json"))
     _write_json(ctx.output / CUES_NAME, [cue.model_dump(mode="json") for cue in cues])
-    artifacts = [STORYBOARD_NAME, EDL_NAME, CUES_NAME]
+    return [STORYBOARD_NAME, EDL_NAME, CUES_NAME], len(shots), len(cues)
+
+
+def _timeline_seconds(ctx: PipelineContext) -> float:
+    return float(_read_json(ctx.output / EDL_NAME)["total_duration_seconds"])
+
+
+def _planned_seconds(ctx: PipelineContext, text: str) -> float:
+    return ctx.request.duration_seconds or estimate_seconds(len(text.split()))
+
+
+def _stage_direction(ctx: PipelineContext) -> StageOutcome:
+    script = _read_json(ctx.output / SCRIPT_NAME)
+    text = _spoken_text(script, ctx.request.account)
+    artifacts, shots, cues = _write_direction(ctx, _planned_seconds(ctx, text))
     return StageOutcome(
         result=StageResult(
-            stage=stage,
+            stage=StageName.DIRECTION,
             status=StageStatus.COMPLETED,
             artifacts=artifacts,
-            metrics={"shots": len(shots), "cues": len(cues)},
+            metrics={"shots": shots, "cues": cues},
         ),
         artifacts=artifacts,
     )
@@ -341,17 +357,19 @@ def _stage_direction(ctx: PipelineContext) -> StageOutcome:
 def _stage_voice(ctx: PipelineContext) -> StageOutcome:
     stage = StageName.VOICE
     script = _read_json(ctx.output / SCRIPT_NAME)
-    spoken = load_script_constraints(ctx.request.account).spoken_fields
-    text = " ".join(_sanitize(script.get(field, ""), limit=2000) for field in spoken).strip()
+    text = _spoken_text(script, ctx.request.account)
     request = VoiceRequest(
         account=ctx.request.account,
         text=text,
         output_path=ctx.output / AUDIO_NAME,
-        seconds=ctx.request.duration_seconds,
+        seconds=_planned_seconds(ctx, text),
     )
     try:
         synthesis: SynthesisResult = ctx.voice.synthesize(request)
         master = master_audio(ctx.output / AUDIO_NAME, ctx.output / MASTERED_NAME)
+        if ctx.request.duration_seconds is None:
+            # The voice is the clock: recut the timeline to what was actually spoken.
+            _write_direction(ctx, fit_to_publish_range(ctx.output / MASTERED_NAME))
     except (VoiceError, MediaError) as exc:
         return _failed(stage, f"voice failed: {exc}")
     artifacts = [AUDIO_NAME, MASTERED_NAME]
@@ -368,6 +386,7 @@ def _stage_voice(ctx: PipelineContext) -> StageOutcome:
                 "fallback_reason": synthesis.fallback_reason or "",
                 "lufs_after": master.lufs_after,
                 "master_mode": master.mode,
+                "duration_seconds": _timeline_seconds(ctx),
             },
         ),
         artifacts=artifacts,
@@ -484,7 +503,7 @@ def _stage_edit(ctx: PipelineContext) -> StageOutcome:
 def _stage_quality(ctx: PipelineContext) -> StageOutcome:
     stage = StageName.QUALITY
     report = run_quality_gates(
-        ctx.output / VIDEO_NAME, expected_duration=ctx.request.duration_seconds
+        ctx.output / VIDEO_NAME, expected_duration=_timeline_seconds(ctx)
     )
     _write_json(ctx.output / QUALITY_NAME, report.model_dump(mode="json"))
     metrics: dict[str, float | int | str | bool] = {"checks": len(report.checks)}
@@ -532,7 +551,7 @@ def _stage_approval(ctx: PipelineContext) -> StageOutcome:
         run_id=ctx.request.run_id,
         account=ctx.request.account,
         summary=(
-            f"{ctx.request.account.value}: {ctx.request.duration_seconds:.0f}s vertical master "
+            f"{ctx.request.account.value}: {_timeline_seconds(ctx):.0f}s vertical master "
             f"ready for approval"
         ),
         video_path=ctx.output / VIDEO_NAME,
@@ -587,7 +606,7 @@ def _stage_delivery(ctx: PipelineContext) -> StageOutcome:
             "video": VIDEO_NAME,
             "approved_by": approved[-1].approver,
             "approved_at": approved[-1].decided_at.isoformat(),
-            "duration_seconds": ctx.request.duration_seconds,
+            "duration_seconds": _timeline_seconds(ctx),
         },
     )
     return StageOutcome(

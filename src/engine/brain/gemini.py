@@ -1,17 +1,17 @@
-"""Gemini API writer for the script stage, running the Gemma 4 models.
+"""Gemini API writer for the script stage: Gemma 4 first, Gemini Flash behind it.
 
-The key comes from the environment only. `gemma-4-31b-it` answers first and
-`gemma-4-26b-a4b-it` takes over on 429/500/503 — the errors a free-tier ceiling
-produces. A 400 or 403 stops at the first model: replaying a bad request or a
-bad key against a second model only spends quota for the same refusal.
+The key comes from the environment only. The models of `MODEL_CHAIN` are tried in
+order, moving on only for 429/500/503. A 400 or 403 stops the chain: replaying a
+bad request or a bad key against another model only spends quota for the same
+refusal.
 
 The free tier allows roughly 16K tokens per minute, so successive calls are
 spaced out; a repair attempt otherwise trips the same ceiling twice and turns a
 fixable draft into a failed run.
 
-Gemma 4 thinks by default and streams that thinking back as a `thought` part
-ahead of the answer, so the request asks for minimal thinking and the parser
-ignores any thought part that still arrives.
+The models think by default and may stream that thinking back as a `thought`
+part ahead of the answer, so each request asks for a low level that the model
+supports and the parser ignores any thought part that still arrives.
 """
 
 from __future__ import annotations
@@ -28,6 +28,16 @@ from engine.brain.transport import Transport, TransportError, UrllibTransport
 
 PRIMARY_MODEL = "gemma-4-31b-it"
 FALLBACK_MODEL = "gemma-4-26b-a4b-it"
+FLASH_MODEL = "gemini-3.8-flash"
+LAST_MODEL = "gemini-3.6-flash"
+MODEL_CHAIN = (PRIMARY_MODEL, FALLBACK_MODEL, FLASH_MODEL, LAST_MODEL)
+# A level the model does not support is a 400, which would end the chain there.
+THINKING_LEVELS = {
+    PRIMARY_MODEL: "minimal",
+    FALLBACK_MODEL: "minimal",
+    FLASH_MODEL: "low",
+    LAST_MODEL: "medium",
+}
 # Only these say "come back later"; a bad key or a malformed request never will.
 FALLBACK_STATUSES = frozenset({429, 500, 503})
 API_KEY_ENVS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
@@ -51,7 +61,7 @@ class GeminiClient:
         transport: Transport | None = None,
         environ: Mapping[str, str] | None = None,
         timeout: float = 120.0,
-        models: Sequence[str] = (PRIMARY_MODEL, FALLBACK_MODEL),
+        models: Sequence[str] = MODEL_CHAIN,
         backoff_seconds: float = DEFAULT_BACKOFF_SECONDS,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
@@ -106,7 +116,7 @@ class GeminiClient:
                     "responseMimeType": "application/json",
                     # Gemma 4 rejects thinkingBudget with a 400 and ignores
                     # includeThoughts, so the level is the only knob that works.
-                    "thinkingConfig": {"thinkingLevel": "minimal"},
+                    "thinkingConfig": {"thinkingLevel": THINKING_LEVELS.get(model, "low")},
                 },
             }
             self._last_call_at = self._clock()
