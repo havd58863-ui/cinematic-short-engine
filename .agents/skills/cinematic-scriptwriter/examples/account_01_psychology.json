@@ -1,0 +1,18 @@
+{
+  "account": "account_01_psychology",
+  "title": "The Message You Keep Rereading",
+  "hook_family": "contradiction",
+  "visual_metaphor": "A figure in a half open doorway, lit by a phone",
+  "hook": "You swore you would delete it. You reread it.",
+  "curiosity": "And you already know every word. Nothing new is waiting inside that thread. Still, your thumb finds it late at night, slows down at one line, and stays there. What are you looking for, if not information?",
+  "psychological_mechanism": "Often, an unfinished moment keeps pulling attention back. Your mind treats the conversation like a door left half open. Each reading offers a chance to find a different tone, a hidden meaning, or the sentence that would have changed everything. For a few seconds it can feel like progress. But the words never move. Only your interpretation does, and each new version gives you one more reason to return.",
+  "realization": "So perhaps you are not missing the person as much as the ending. You may be rereading for the moment where it all makes sense. Some conversations never offer that moment. Waiting for them to explain themselves keeps you standing in the doorway, while the rest of your evening waits behind you.",
+  "final_line": "You can close it without an answer. Notice what happens before you reread it again.",
+  "on_screen_text": ["You said you would delete it", "What are you looking for?", "No answer required"],
+  "visual_prompts": [
+    {"beat": "hook", "visual_prompt": "Dark bedroom, phone glow on a still hand, deep navy, warm amber lamp, slow push"},
+    {"beat": "psychological_mechanism", "visual_prompt": "Long teal corridor with a half open door, small silhouette, haze, slow tracking"},
+    {"beat": "final_line", "visual_prompt": "Phone face down beside a window at dawn, soft rain, slow reveal"}
+  ],
+  "self_review": {"framework": "PAS", "triggers": ["contrast", "question"], "weakest_beat": "curiosity", "fix_applied": "Ended it on a direct question"}
+}
