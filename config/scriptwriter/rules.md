@@ -7,3 +7,5 @@
 - Every beat adds new information. No research-style authority claims.
 - Spoken fields hold only words the voice says: no camera terms, brackets or labels.
 - Seamless loop: the last sentence leads naturally back into the first.
+- Also return "on_screen_text": 3-5 headlines of at most 6 words that add tension, not a copy of the voice.
+- Also return "visual_prompts": one {"beat": <spoken field name>, "visual_prompt": <concrete scene>} per spoken field, in the account's visual language.

@@ -36,7 +36,7 @@ constraints:
     required_fields:
       write: [hook, curiosity, psychological_mechanism, realization, final_line, title, hook_family, visual_metaphor]
       edit: [hook, curiosity, psychological_mechanism, realization, final_line, edits, self_scores]
-    total_words: [150, 230]
+    total_words: [155, 200]  # ~70-90 s of narration
     hook_field: hook
     hook_max_words: 12
     beat_budgets:
@@ -51,7 +51,7 @@ constraints:
     required_fields:
       write: [cold_open, question, journey, discovery, emotional_turn, payoff, after_image, title, world, hero_shot]
       edit: [cold_open, question, journey, discovery, emotional_turn, payoff, after_image, edits, self_scores]
-    total_words: [190, 300]
+    total_words: [190, 225]  # ~70-90 s of narration
     beat_budgets:
       cold_open: [12, 22]
       question: [12, 20]

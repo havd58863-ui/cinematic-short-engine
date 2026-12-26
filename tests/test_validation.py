@@ -164,7 +164,7 @@ def test_whitespace_only_required_field_rejected():
 def test_constraints_are_read_from_writing_gate():
     psych = load_script_constraints(AccountId.PSYCHOLOGY)
     story = load_script_constraints(AccountId.STORYTELLING)
-    assert psych.total_words == (150, 230)
+    assert psych.total_words == (155, 200)
     assert psych.beat_budgets["hook"] == BeatBudget(min_words=8, max_words=12)
     assert psych.hook_field == "hook"
     assert psych.hook_max_words == 12
@@ -175,7 +175,7 @@ def test_constraints_are_read_from_writing_gate():
     assert psych.min_english_ratio == 0.95
     assert psych.max_repetition_ratio == 0.15
     assert psych.duplication_threshold == 0.85
-    assert story.total_words == (190, 300)
+    assert story.total_words == (190, 225)
     assert story.beat_budgets["journey"] == BeatBudget(min_words=61, max_words=95)
     assert "hero_shot" in story.required_fields
     edit = load_script_constraints(AccountId.PSYCHOLOGY, task_type="edit")
