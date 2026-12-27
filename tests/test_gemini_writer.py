@@ -9,6 +9,7 @@ import pytest
 
 from engine.brain.gemini import (
     FALLBACK_MODEL,
+    FLASH_MODEL,
     MODEL_CHAIN,
     PRIMARY_MODEL,
     GeminiClient,
@@ -141,15 +142,86 @@ def test_an_empty_prompt_never_reaches_the_api(stub_transport) -> None:
     assert stub.calls == []
 
 
-@pytest.mark.parametrize("body", ["not json", "[1, 2]"])
-def test_a_reply_outside_json_is_refused(stub_transport, body: str) -> None:
+@pytest.mark.parametrize("body", ["not json", "[1, 2]", "[]"])
+def test_a_reply_outside_json_is_refused_by_the_last_model(
+    stub_transport, body: str
+) -> None:
     with pytest.raises(GeminiWriterError, match="JSON"):
-        _client(stub_transport([_reply(text=body)])).generate_json("write")
+        _client(stub_transport([_reply(text=body)]), models=(PRIMARY_MODEL,)).generate_json(
+            "write"
+        )
 
 
-def test_a_reply_without_text_is_refused(stub_transport) -> None:
+def test_a_reply_without_text_is_refused_by_the_last_model(stub_transport) -> None:
     with pytest.raises(GeminiWriterError, match="no text"):
-        _client(stub_transport([{"candidates": []}])).generate_json("write")
+        _client(stub_transport([{"candidates": []}]), models=(PRIMARY_MODEL,)).generate_json(
+            "write"
+        )
+
+
+def test_a_single_element_array_is_unwrapped_before_the_contract(stub_transport) -> None:
+    array = _reply(text=json.dumps([_script()]))
+    stub = stub_transport([array])
+
+    reply = _client(stub).generate_json("write")
+
+    assert reply.payload == _script()
+    assert reply.model == PRIMARY_MODEL
+    assert reply.attempts == 1
+    assert reply.fallback_reason is None
+    prompt = stub.calls[0]["payload"]["contents"][0]["parts"][0]["text"]
+    assert "Return a single JSON object" in prompt and "never a JSON array" in prompt
+
+
+def test_the_unwrapped_array_still_passes_the_script_contract(stub_transport) -> None:
+    draft = ScriptWriter(
+        _client(stub_transport([_reply(text=json.dumps([_script()]))])), account=PSYCH
+    ).write("Why waiting for certainty quietly becomes the decision.")
+
+    assert draft.script == _script()
+    assert draft.attempts == 1
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [("[]", "an empty list"), ('[{"hook": "a"}, {"hook": "b"}]', "a list of 2 items")],
+)
+def test_an_unusable_array_on_the_smaller_model_moves_to_flash(
+    stub_transport, body: str, reason: str
+) -> None:
+    stub = stub_transport([_reply(text=body), _reply()])
+
+    reply = _client(stub, models=(FALLBACK_MODEL, FLASH_MODEL)).generate_json("write")
+
+    assert reply.model == FLASH_MODEL
+    assert reply.attempts == 2
+    assert reply.payload == _script()
+    assert reply.fallback_reason is not None
+    assert FALLBACK_MODEL in reply.fallback_reason and reason in reply.fallback_reason
+    assert [call["url"].split("/models/")[1].split(":")[0] for call in stub.calls] == [
+        FALLBACK_MODEL,
+        FLASH_MODEL,
+    ]
+
+
+def test_a_plain_text_reply_moves_to_the_next_model(stub_transport) -> None:
+    stub = stub_transport([_reply(text="I would rather describe the script."), _reply()])
+
+    reply = _client(stub, models=(FALLBACK_MODEL, FLASH_MODEL)).generate_json("write")
+
+    assert reply.model == FLASH_MODEL
+    assert reply.fallback_reason is not None and "did not return JSON" in reply.fallback_reason
+
+
+def test_a_bad_reply_does_not_swallow_a_403_on_the_next_model(stub_transport) -> None:
+    stub = stub_transport([_reply(text="[]"), TransportError("HTTP 403", status=403)])
+
+    with pytest.raises(GeminiWriterError) as caught:
+        _client(stub, models=(FALLBACK_MODEL, FLASH_MODEL)).generate_json("write")
+
+    message = str(caught.value)
+    assert "an empty list" in message and "403" in message
+    assert len(stub.calls) == 2
 
 
 def test_a_repair_waits_out_the_free_tier_window(stub_transport) -> None:
@@ -333,8 +405,8 @@ def test_a_fenced_answer_behind_a_thought_part_is_read(stub_transport) -> None:
     assert _client(stub_transport([reply])).generate_json("write").payload == _script()
 
 
-def test_a_thought_only_reply_is_refused(stub_transport) -> None:
+def test_a_thought_only_reply_is_refused_by_the_last_model(stub_transport) -> None:
     reply = {"candidates": [{"content": {"parts": [{"text": "still thinking", "thought": True}]}}]}
 
     with pytest.raises(GeminiWriterError, match="no text"):
-        _client(stub_transport([reply])).generate_json("write")
+        _client(stub_transport([reply]), models=(PRIMARY_MODEL,)).generate_json("write")

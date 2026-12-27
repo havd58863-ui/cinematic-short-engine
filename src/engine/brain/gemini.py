@@ -1,9 +1,16 @@
 """Gemini API writer for the script stage: Gemma 4 first, Gemini Flash behind it.
 
 The key comes from the environment only. The models of `MODEL_CHAIN` are tried in
-order, moving on only for 429/500/503. A 400 or 403 stops the chain: replaying a
-bad request or a bad key against another model only spends quota for the same
+order, moving on for 429/500/503 and for a reply that is not a JSON object: an
+answer shaped wrong is the model's own miss, not a broken request, so the next
+model may still get it right. A 400 or 403 stops the chain: replaying a bad
+request or a bad key against another model only spends quota for the same
 refusal.
+
+Gemma 4 answers a JSON-format request with `[{...}]` now and then, so a
+single-element array of one object is unwrapped before the contract ever sees
+it. Anything else that is not an object (an empty array, several items, plain
+text) is handed to the next model with the reason recorded.
 
 The free tier allows roughly 16K tokens per minute, so successive calls are
 spaced out; a repair attempt otherwise trips the same ceiling twice and turns a
@@ -44,10 +51,15 @@ API_KEY_ENVS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_BACKOFF_SECONDS = 12.0
 TEMPERATURE = 0.7
+SHAPE_INSTRUCTION = "Return a single JSON object {...}, never a JSON array [...]."
 
 
 class GeminiWriterError(RuntimeError):
     """The writer has no key, or the API refused every model it was allowed to try."""
+
+
+class UnusableReply(GeminiWriterError):
+    """An answer no parser could turn into a script; the next model may still write one."""
 
 
 class GeminiClient:
@@ -109,7 +121,9 @@ class GeminiClient:
         for index, model in enumerate(self._models, start=1):
             self._respect_the_window()
             payload = {
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "contents": [
+                    {"role": "user", "parts": [{"text": f"{prompt}\n\n{SHAPE_INSTRUCTION}"}]}
+                ],
                 "generationConfig": {
                     "temperature": TEMPERATURE,
                     "candidateCount": 1,
@@ -133,9 +147,17 @@ class GeminiClient:
                     notes.append(message)
                     continue
                 raise GeminiWriterError("; ".join([*notes, message])) from exc
+            try:
+                answer = _json_object(response, model)
+            except UnusableReply as exc:
+                message = str(exc)
+                if index < len(self._models):
+                    notes.append(message)
+                    continue
+                raise GeminiWriterError("; ".join([*notes, message])) from exc
             reply = ScriptReply(
                 model=model,
-                payload=_json_object(response, model),
+                payload=answer,
                 attempts=index,
                 fallback_reason="; ".join(notes) or None,
             )
@@ -168,7 +190,7 @@ def _answer_text(response: Mapping[str, Any]) -> str:
             if isinstance(text, str) and text.strip():
                 texts.append(text)
     if not texts:
-        raise GeminiWriterError("the Gemini API returned no text for a JSON-format request")
+        raise UnusableReply("the Gemini API returned no text for a JSON-format request")
     return "".join(texts)
 
 
@@ -182,12 +204,22 @@ def _unfenced(text: str) -> str:
     return match.group("body").strip() if match else stripped
 
 
+def _shape(value: Any) -> str:
+    if isinstance(value, list):
+        items = f"{len(value)} item{'s' if len(value) != 1 else ''}"
+        return "an empty list" if not value else f"a list of {items}"
+    return f"a JSON {type(value).__name__}"
+
+
 def _json_object(response: Mapping[str, Any], model: str) -> dict[str, Any]:
+    """One script object; a single-element array is unwrapped, anything else is a miss."""
     text = _unfenced(_answer_text(response))
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError as exc:
-        raise GeminiWriterError(f"{model} did not return JSON: {text[:200]!r}") from exc
-    if not isinstance(parsed, dict):
-        raise GeminiWriterError(f"{model} returned {type(parsed).__name__}, expected a JSON object")
-    return parsed
+        raise UnusableReply(f"{model} did not return JSON: {text[:200]!r}") from exc
+    if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
+        return dict(parsed[0])
+    if isinstance(parsed, dict):
+        return parsed
+    raise UnusableReply(f"{model} returned {_shape(parsed)}, expected a JSON object")
