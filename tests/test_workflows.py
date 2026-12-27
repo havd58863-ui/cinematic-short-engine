@@ -237,8 +237,18 @@ def test_the_run_outputs_are_uploaded_even_after_a_failure(workflow: dict) -> No
 
     assert upload["if"] == "always()"
     assert upload["uses"].startswith("actions/upload-artifact@")
-    for name in ("run_manifest.json", "events.jsonl", "status.json", "quality.json", "final.mp4"):
+    for name in (
+        "run_manifest.json",
+        "events.jsonl",
+        "status.json",
+        "quality.json",
+        "final.mp4",
+        "script.json",
+        "voice_mastered.wav",
+        "references/",
+    ):
         assert name in upload["with"]["path"]
+    assert upload["with"]["retention-days"] == 30
 
 
 def test_the_artifact_paths_never_collapse_to_the_filesystem_root(workflow: dict) -> None:
@@ -246,9 +256,13 @@ def test_the_artifact_paths_never_collapse_to_the_filesystem_root(workflow: dict
     paths = [line.strip() for line in upload["with"]["path"].splitlines() if line.strip()]
 
     assert all(not path.startswith("/") for path in paths)
+    assert all(not path.startswith("#") for path in paths)
     run_files = [path for path in paths if not path.startswith("${{ runner.temp }}")]
-    assert len(run_files) == 5
+    assert len(run_files) == 8
     assert "${{ env.RUN_DIR || 'runs/manual-run' }}/final.mp4" in run_files
+    assert "${{ env.RUN_DIR || 'runs/manual-run' }}/script.json" in run_files
+    assert "${{ env.RUN_DIR || 'runs/manual-run' }}/voice_mastered.wav" in run_files
+    assert "${{ env.RUN_DIR || 'runs/manual-run' }}/references/" in run_files
     for path in run_files:
         assert path.startswith("${{ env.RUN_DIR || 'runs/manual-run' }}/")
     assert upload["with"]["name"] == "run-${{ env.RUN_ID || 'manual-run' }}"

@@ -228,15 +228,21 @@ jobs:
           # env.RUN_DIR is empty when the resolve step itself failed, and an empty
           # prefix would upload "/run_manifest.json" from the filesystem root.
           name: run-${{ env.RUN_ID || 'manual-run' }}
+          # The script, the mastered voice and the reference images explain a run
+          # nobody can re-watch. Keep this a YAML comment: inside `path: |` a line
+          # starting with # would be uploaded as a file name.
           path: |
             ${{ env.RUN_DIR || 'runs/manual-run' }}/run_manifest.json
             ${{ env.RUN_DIR || 'runs/manual-run' }}/events.jsonl
             ${{ env.RUN_DIR || 'runs/manual-run' }}/status.json
             ${{ env.RUN_DIR || 'runs/manual-run' }}/quality.json
             ${{ env.RUN_DIR || 'runs/manual-run' }}/final.mp4
+            ${{ env.RUN_DIR || 'runs/manual-run' }}/script.json
+            ${{ env.RUN_DIR || 'runs/manual-run' }}/voice_mastered.wav
+            ${{ env.RUN_DIR || 'runs/manual-run' }}/references/
             ${{ runner.temp }}/pipeline.log
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 30
 
       - name: Fail when the pipeline did not succeed
         if: env.PIPELINE_EXIT != '0'
