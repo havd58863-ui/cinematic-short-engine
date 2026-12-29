@@ -224,7 +224,19 @@ def test_a_recorded_cue_is_downloaded_under_the_voice(
     assert resolved.name == "whoosh"
     assert resolved.at_seconds == pytest.approx(2.0)
     assert resolved.gain_db == pytest.approx(-14.0)
-    assert resolved.license
     assert pathlib.Path(resolved.path).is_file()
+    # The cue carries its own credit, not a pointer at another file's record.
+    assert resolved.license == "cc0"
+    assert resolved.title == "Air whoosh"
+    assert resolved.creator == "recordist"
+    assert resolved.provider
+    assert resolved.source_url
+    assert resolved.credit == f'"Air whoosh" by recordist (cc0) — {resolved.source_url}'
     record = json.loads((tmp_path / SFX_RECORD).read_text(encoding="utf-8"))
-    assert record["cues"][0]["name"] == "whoosh"
+    cue = record["cues"][0]
+    assert cue["name"] == "whoosh"
+    assert cue["license"] == "cc0"
+    assert cue["creator"] == "recordist"
+    assert cue["source_url"] == resolved.source_url
+    assert cue["credit"] == resolved.credit
+    assert "see music.json credit" not in (tmp_path / SFX_RECORD).read_text(encoding="utf-8")

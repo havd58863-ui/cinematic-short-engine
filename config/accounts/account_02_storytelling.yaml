@@ -42,6 +42,12 @@ music:
 length:
   primary_range_seconds: [75, 120]
   rule: "Only when the story earns it. Never add dead scenes to lengthen."
+
+# The brief this account writes from when a run passes no --brief. It lives beside the
+# identity it must obey, so one account can never inherit the other's idea.
+default_brief: >-
+  A library book is returned exactly every ten years, always by a reader who never
+  seems to age, and the librarian finally decides to follow her home.
 continuity_gate:
   - "Character face stable; wardrobe matches previous scene."
   - "Object placement logical; screen direction does not reverse without narrative reason."

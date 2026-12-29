@@ -49,6 +49,12 @@ music:
   loudness_reference: "House target begins around -14 LUFS integrated, conservative peak control (DNA section 5)."
 length:
   rule: "As long as the idea earns. Never lengthen only to reach a duration target."
+
+# The brief this account writes from when a run passes no --brief. It lives beside the
+# identity it must obey, so one account can never inherit the other's idea.
+default_brief: >-
+  Why some people go quiet in the middle of a conflict instead of arguing back,
+  and what that silence is protecting.
 cross_account_forbidden:
   - "No storybook world-building or recurring story characters (Account 2 territory)."
   - "No wonder/nostalgia story arc as the core engine."

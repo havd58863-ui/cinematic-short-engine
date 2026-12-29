@@ -1,8 +1,8 @@
-"""Art direction for generation: one account's guide, injected at every prompt seam.
+"""Art direction for generation: each account's own guide, injected at every prompt seam.
 
-The guide lives in `config/style_guide/<account>/style.yaml` and is loaded only for
-the account that declares it, so `account_02_storytelling` keeps its own visual DNA
-untouched. Every prompt that reaches a model passes `apply_style` (which is
+The guides live in `config/style_guide/<account>/style.yaml` and are loaded only for
+the account that declares them, so neither account can read, or silently wear, the
+other's look. Every prompt that reaches a model passes `apply_style` (which is
 idempotent, because direction, references and shots all call it) and
 `assert_style_isolated` (which refuses a prompt carrying the other account's look).
 """
@@ -19,11 +19,26 @@ STORYTELLING = "account_02_storytelling"
 MAX_PROMPT_CHARS = 1900
 _PROMPT_SEPARATOR = "\n\nArt direction: "
 
-# Phrases that carry account 02's storybook identity (its `visual.master_language`).
-# A psychology prompt may never wear them; the reverse direction uses the guide's
-# own markers. Two markers, or the guide's own opening sentence, is a leak; a single
-# shared colour word is a coincidence and must not abort a paid shot.
-STORYTELLING_MARKERS = ("storybook realism", "cinematic storybook", "warm nostalgic")
+# Fallbacks for a config tree that carries no guide (a partial fixture, never production):
+# the markers of each account's published guide, so isolation still has something to say.
+PSYCHOLOGY_MARKERS = (
+    "poetic stillness",
+    "luminous contemplative",
+    "the luminous thread",
+    "muted sage",
+    "mineral blue",
+    "warm ivory",
+)
+STORYTELLING_MARKERS = (
+    "lantern anime",
+    "emberlit",
+    "painterly anime",
+    "lantern amber",
+    "wool cream",
+    "barn red",
+    "spruce green",
+    "night slate",
+)
 SIGNATURE_CHARS = 63
 
 
@@ -80,10 +95,12 @@ def apply_style(prompt: str, account: str | Any, *, config_dir: str | None = Non
 
 def _foreign_identity(account: str | Any, *, config_dir: str | None = None) -> tuple[str, tuple[str, ...]]:
     """The other account's opening signature and the phrases that name its look."""
-    if str(account) == STORYTELLING:
-        signature = " ".join(style_prefix(PSYCHOLOGY, config_dir=config_dir).split())
-        return signature[:SIGNATURE_CHARS].lower(), _markers(PSYCHOLOGY, config_dir=config_dir)
-    return "", STORYTELLING_MARKERS
+    other = PSYCHOLOGY if str(account) == STORYTELLING else STORYTELLING
+    signature = " ".join(style_prefix(other, config_dir=config_dir).split())
+    markers = _markers(other, config_dir=config_dir)
+    if not markers:
+        markers = PSYCHOLOGY_MARKERS if other == PSYCHOLOGY else STORYTELLING_MARKERS
+    return signature[:SIGNATURE_CHARS].lower(), markers
 
 
 def assert_style_isolated(

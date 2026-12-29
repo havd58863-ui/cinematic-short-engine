@@ -231,6 +231,8 @@ jobs:
           # The script, the mastered voice and the reference images explain a run
           # nobody can re-watch. Keep this a YAML comment: inside `path: |` a line
           # starting with # would be uploaded as a file name.
+          # edl/storyboard/cues/shots and music/sfx/approvals are the planning and
+          # audit trail: the cut, the licensed audio credits, and who approved what.
           path: |
             ${{ env.RUN_DIR || 'runs/manual-run' }}/run_manifest.json
             ${{ env.RUN_DIR || 'runs/manual-run' }}/events.jsonl
@@ -240,6 +242,13 @@ jobs:
             ${{ env.RUN_DIR || 'runs/manual-run' }}/script.json
             ${{ env.RUN_DIR || 'runs/manual-run' }}/voice_mastered.wav
             ${{ env.RUN_DIR || 'runs/manual-run' }}/references/
+            ${{ env.RUN_DIR || 'runs/manual-run' }}/storyboard.json
+            ${{ env.RUN_DIR || 'runs/manual-run' }}/edl.json
+            ${{ env.RUN_DIR || 'runs/manual-run' }}/cues.json
+            ${{ env.RUN_DIR || 'runs/manual-run' }}/shots.json
+            ${{ env.RUN_DIR || 'runs/manual-run' }}/music.json
+            ${{ env.RUN_DIR || 'runs/manual-run' }}/sfx.json
+            ${{ env.RUN_DIR || 'runs/manual-run' }}/approvals.jsonl
             ${{ runner.temp }}/pipeline.log
           if-no-files-found: warn
           retention-days: 30

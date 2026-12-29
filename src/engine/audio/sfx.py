@@ -15,7 +15,7 @@ from collections.abc import Sequence
 
 from pydantic import Field
 
-from engine.audio.library import LicensedAudioLibrary
+from engine.audio.library import AudioAsset, LicensedAudioLibrary
 from engine.config import load_audio_assets_config
 from engine.contracts import StrictModel
 
@@ -29,7 +29,17 @@ class SfxCue(StrictModel):
     path: str
     gain_db: float
     why: str = Field(min_length=12)
-    license: str
+    license: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    creator: str = Field(min_length=1)
+    provider: str = Field(min_length=1)
+    source_url: str = Field(min_length=1)
+    license_url: str | None = None
+
+    @property
+    def credit(self) -> str:
+        """The line a published description must carry for this cue."""
+        return f'"{self.title}" by {self.creator} ({self.license}) — {self.source_url}'
 
 
 class SfxPlan(StrictModel):
@@ -51,7 +61,7 @@ def plan_sfx(
     allowed = sfx["cues"].get(str(account), {})
     directory = pathlib.Path(output_dir)
     library = library or LicensedAudioLibrary(offline=offline, config_dir=config_dir)
-    resolved: dict[str, str | None] = {}
+    resolved: dict[str, AudioAsset | None] = {}
     cues: list[SfxCue] = []
     skipped: list[str] = []
     for name, at_seconds in requested:
@@ -66,20 +76,25 @@ def plan_sfx(
                 destination_dir=directory / SFX_DIR,
                 min_seconds=0.2,
             )
-            resolved[name] = picked.asset.path if picked.asset is not None else None
+            resolved[name] = picked.asset
             if picked.asset is None:
                 skipped.append(f"{name} at {at_seconds:.2f}s: {picked.reason}")
-        path = resolved[name]
-        if path is None:
+        asset = resolved[name]
+        if asset is None:
             continue
         cues.append(
             SfxCue(
                 name=name,
                 at_seconds=round(float(at_seconds), 3),
-                path=path,
+                path=asset.path,
                 gain_db=sfx["gain_db"][name],
                 why=f"A recorded {name} marks {at_seconds:.2f}s without a generated tone.",
-                license="see music.json credit",
+                license=asset.license,
+                title=asset.title,
+                creator=asset.creator,
+                provider=asset.provider,
+                source_url=asset.source_url,
+                license_url=asset.license_url,
             )
         )
     plan = SfxPlan(cues=cues, skipped=skipped)
@@ -89,7 +104,7 @@ def plan_sfx(
 
 def _record(path: pathlib.Path, plan: SfxPlan) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(plan.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    payload = plan.model_dump(mode="json")
+    for cue, entry in zip(plan.cues, payload["cues"], strict=True):
+        entry["credit"] = cue.credit
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")

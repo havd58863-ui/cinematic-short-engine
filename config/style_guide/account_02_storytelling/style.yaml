@@ -1,0 +1,123 @@
+schema_version: 1
+# دستور فني بصري واحد، مربوط بحساب واحد فقط. `account` أدناه ليس وصفًا: محمّل
+# الإعدادات يرفض الملف إذا خالف اسم المجلد، فلا يمكن قراءته لحساب آخر.
+# Account-bound on purpose: the loader refuses this file for any other account id.
+account: account_02_storytelling
+id: lantern_anime
+name: "Lantern Anime — Emberlit Painterly Anime"
+tagline: "عالم مسكون، يضاء من داخله، ويُروى كأن أحدهم يهمس لك به."
+source_document: LANTERN_ANIME_STYLE_GUIDE.md
+
+emotional_goal: >-
+  Give the viewer wonder, nostalgia and warmth, then leave a question, a feeling
+  or an image behind the last shot — through an inhabited storybook world that is
+  lit from inside by warm practical light, never through spectacle.
+
+visual_principles:
+  - "Semi-realistic cinematic anime: truthful proportions, expressive faces, soft painterly shading."
+  - "Light from inside the world: one practical warm source (lantern, candle, oil lamp, fireplace, train window) at about 4:1 against a cool night-slate ambience."
+  - "Genuine warm materials: worn wood, wool, brass polished by hands, glass, folded paper, steam, frost."
+  - "One inhabited world per piece: every frame holds an object with a history."
+  - "Three-layer staging: a tactile foreground, the action in the middle, the story in the background."
+  - "The world moves, not the camera: steam, snow, pages, rain on glass, drifting embers in a beam."
+  - "Storybook warmth with readable composition, no clutter and no flat cardboard cutouts."
+
+signature_light_thread: >-
+  The Lantern Glow: a real, visible light source inside the frame — a lantern
+  lifted, a candle struck, a train window passing fields, a fireplace waking up.
+  It is shown or clearly implied in the first two shots, it guides the eye and it
+  announces that the world is inhabited; it is never decoration and never magic.
+
+rhythm:
+  beats: [arrival, wonder, turn, discovery, warmth, after_image]
+  visual_change_seconds: [2.5, 5]
+  shot_block_seconds: [7, 11]
+  cut_policy: "Sixty percent motivated match cuts or light passes, thirty percent soft dissolves, ten percent hard cuts on a sound; never fast cutting for attention."
+  slow_motion: "Restrained; a held breath on a discovery, nothing more."
+
+lighting:
+  quality: "One warm practical inside the frame, soft falloff, cool night-slate ambience behind it."
+  contrast: "About four to one warm key against cool ambient; shadows detailed, never crushed."
+  key_direction: "Motivated from the lantern, candle or window; the light enters frame first on a reveal."
+  practicals: "Lantern amber, oil lamp, hearth, brass lamp and train-window glow only; no coloured neon."
+  highlights: "Controlled and rounded, with a painterly roll-off; no blown bloom."
+  shadows: "Soft and warm-brown, holding texture in wool, wood and skin."
+
+palette:
+  base: [lantern amber, wool cream, barn red, spruce green, night slate]
+  accents: [brass, rust]
+  saturation: "Moderate and warm; rich but never neon."
+  grade: "Natural storybook grade with a warm key and a cool night falloff; teal-and-orange grading forbidden."
+  monochrome_rules: "Never one endless amber wash; vary environments per story and keep the night slate present."
+
+camera:
+  angles: [child_eye_level_wonder, over_the_shoulder, warm_silhouette, side_profile_in_light, hands_and_props, reaction_eyes]
+  allowed_moves: [locked_off, slow_lateral_parallax, delicate_push_in, gentle_focus_pull]
+  forbidden_moves: [whip_pan, handheld_shake, fast_zoom, drone_spectacle, arbitrary_spin]
+  framing: "Layered three-plane frames, foreground texture, readable silhouettes, natural doorways and windows."
+  movement_rule: "Motion belongs to the world (steam, snow, pages, rain); dialogue is never shown on lips."
+
+lenses:
+  wide: "28mm environmental frames that place the character inside an inhabited world."
+  normal: "40-50mm character frames with a natural, close perspective."
+  macro: "Tactile macro on the story object: paper, brass, wool, frost, a key in a palm."
+  depth_of_field: "Natural optical depth with painterly falloff; no digital bokeh mush."
+
+textures:
+  - "Worn wood, wool, brass polished by hands, glass, folded paper, rope and leather."
+  - "Steam, frost, dust and drifting embers that appear only inside a beam of light."
+  - "Painterly anime shading with real material response, never plastic skin."
+  - "Fine grain and a slight halation kept under control."
+
+sound_world:
+  narrator: "Warm, deep, literary storyteller; intimate, never declamatory."
+  ambience: "Train steam, pages, wood, rain on glass, footsteps on gravel, a hearth settling."
+  music: "Solo instruments: music box, celesta, low strings, wooden piano; no showy orchestra."
+  silence: "A 300-500ms listening pause after every discovery; silence is part of the story."
+  sfx_policy: "Only real recorded sounds; generated sine/aevalsrc effects are forbidden."
+
+forbidden:
+  - "Neon signage and unmotivated coloured light."
+  - "Glowing magic particles, sparkles, magical halos and ember showers used as decoration."
+  - "Photorealistic over-realism that lands in the uncanny valley: plastic faces, glassy eyes, perfect teeth."
+  - "Flat cel-shaded cardboard cutouts with no material and no light."
+  - "Stock-looking skin and textures, and repeated or recycled compositions."
+  - "Showy camera moves, drone spectacle and fast cutting with no story function."
+  - "Any use of account 01's palette or vocabulary (muted sage, warm ivory, mineral blue, honey-gold)."
+  - "Dialogue shown on lips: no lip-sync close-up of a speaking mouth."
+
+# الحروف التي تكشف هذا الأسلوب: أي برومبت لحساب آخر يحتويها = تسرّب مرفوض.
+isolation_markers:
+  - "lantern anime"
+  - "emberlit"
+  - "painterly anime"
+  - "lantern amber"
+  - "wool cream"
+  - "barn red"
+  - "spruce green"
+  - "night slate"
+
+prompt:
+  prefix: >-
+    Lantern Anime — emberlit painterly anime realism: a semi-realistic cinematic
+    anime frame with expressive faces, soft painterly shading and genuine warm
+    materials — worn wood, wool, brass polished by hands, glass, folded paper,
+    steam, frost, dust only inside a beam of light. One practical warm source
+    inside the frame (lantern, candle, oil lamp, hearth, train window) at about
+    four to one against a cool night slate ambience, the source visible or clearly
+    implied early. Restrained palette of lantern amber, wool cream, barn red,
+    spruce green and night slate; controlled highlights, detailed warm shadows,
+    painterly texture instead of plastic smoothness. Three-layer staging, a tactile
+    foreground, the action in the middle, the story behind. Observational camera:
+    locked-off frames, slow lateral parallax, delicate pushes; the world moves in
+    steam, snow, pages and rain on glass. Dialogue is never shown on lips: use
+    over-the-shoulder frames, warm silhouettes, distant side profiles, hands and
+    objects, and reaction shots of eyes listening. One story object with a history
+    appears, changes and returns.
+  negative: >-
+    Neon signage, glowing magic particles, sparkles, magical halos, photorealistic
+    plastic faces, uncanny valley over-realism, glassy eyes, flat cel-shaded
+    cardboard cutouts, generic stock footage, oversaturated teal-and-orange grading,
+    excessive bloom, harsh digital sharpening, aggressive camera moves, drone
+    spectacle, frantic cutting, lip-sync close-ups of a speaking mouth, inconsistent
+    character identity, distorted hands, warped architecture, text artifacts.

@@ -195,8 +195,9 @@ def load_style_guide(
     """Load the art-direction guide that belongs to `account_id`, or None when it has none.
 
     A guide declares `account:` and the loader refuses it for any other id, so one
-    account's look can never be read, or silently applied, for the other. Account 02
-    has no guide, so its prompts stay exactly as they were.
+    account's look can never be read, or silently applied, for the other. Each account
+    ships its own guide (`poetic_stillness`, `lantern_anime`); a config tree without
+    one keeps that account's prompts exactly as they were.
     """
     path = style_guide_path(account_id, config_dir)
     if not path.is_file():
@@ -293,6 +294,32 @@ def load_style_guide(
         "prompt_prefix": _text(prompt.get("prefix"), f"{path.name}#prompt.prefix"),
         "negative_prompt": _text(prompt.get("negative"), f"{path.name}#prompt.negative"),
     }
+
+
+DEFAULT_BRIEF_MIN_WORDS = 6
+
+
+def load_default_brief(
+    account_id: str, config_dir: str | pathlib.Path | None = None
+) -> str:
+    """The story brief this account writes from when a run names none.
+
+    It lives in `config/accounts/<account>.yaml` beside the identity it must obey, so a
+    run without `--brief` never falls back to another account's idea.
+    """
+    account = str(account_id)
+    if account not in ACCOUNT_FILES:
+        raise ConfigError(
+            f"unknown account {account!r}; the configured accounts are {', '.join(ACCOUNT_FILES)}"
+        )
+    profile = load_account(account, config_dir)
+    brief = _text(profile.get("default_brief"), f"{account}.default_brief").strip()
+    if len(brief.split()) < DEFAULT_BRIEF_MIN_WORDS:
+        raise ConfigError(
+            f"{account}.default_brief must be a real brief of at least "
+            f"{DEFAULT_BRIEF_MIN_WORDS} words"
+        )
+    return brief
 
 
 def load_models_config(config_dir: str | pathlib.Path | None = None) -> dict[str, Any]:
@@ -571,7 +598,17 @@ def validate_configuration(config_dir: str | pathlib.Path | None = None) -> dict
         raise ConfigError(f"Expected both account files, found: {found}")
 
     accounts = {account_id: load_account(account_id, root) for account_id in ACCOUNT_FILES}
-    common = ("id", "name", "language", "voice", "music", "length", "cross_account_forbidden")
+    common = (
+        "id",
+        "name",
+        "language",
+        "voice",
+        "music",
+        "length",
+        "cross_account_forbidden",
+        "default_brief",
+    )
+    default_briefs: dict[str, str] = {}
     for account_id, account in accounts.items():
         _require_fields(account_id, account, common)
         forbidden = account.get("cross_account_forbidden")
@@ -579,7 +616,15 @@ def validate_configuration(config_dir: str | pathlib.Path | None = None) -> dict
             raise ConfigError(f"{account_id} must declare non-empty cross_account_forbidden rules")
         if account.get("language", {}).get("voice") != "en":
             raise ConfigError(f"{account_id} violates the DNA English-voice rule")
-        load_cross_account_terms(account_id, root)
+        brief = load_default_brief(account_id, root)
+        terms = load_cross_account_terms(account_id, root)
+        leaks = [entry["term"] for entry in terms if entry["term"] in brief.lower()]
+        if leaks:
+            raise ConfigError(
+                f"{account_id}.default_brief carries another account's vocabulary: "
+                + ", ".join(leaks)
+            )
+        default_briefs[account_id] = brief
 
     psych = accounts["account_01_psychology"]
     story = accounts["account_02_storytelling"]
@@ -630,6 +675,7 @@ def validate_configuration(config_dir: str | pathlib.Path | None = None) -> dict
             account_id: (guide["id"] if guide else None)
             for account_id, guide in style_guides.items()
         },
+        "default_briefs": default_briefs,
         "audio_licenses": audio_assets["licenses"]["allow"],
         "references": {"default_model": references["cloudflare"]["default_model"]},
         "reactor": {

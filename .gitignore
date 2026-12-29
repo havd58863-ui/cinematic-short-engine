@@ -29,3 +29,8 @@ vendor/openmontage/
 *.wav
 *.mp3
 !assets/**/*.mp4
+
+# Coverage data (produced by a local `coverage run`)
+.coverage
+coverage.xml
+htmlcov/
