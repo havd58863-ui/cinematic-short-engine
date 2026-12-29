@@ -11,7 +11,13 @@ from engine.brain.transport import TransportError
 from engine.contracts import AccountId
 from engine.edit.render import run_media_command
 from engine.qa.gates import probe_media
-from engine.visuals.shots import ReactorProvider, SdkCaptureRunner, ShotError, ShotRequest
+from engine.visuals.shots import (
+    FrameFit,
+    ReactorProvider,
+    SdkCaptureRunner,
+    ShotError,
+    ShotRequest,
+)
 
 API = "https://api.reactor.inc"
 PROMPT = "A phone glowing face-up in an empty room at night."
@@ -726,3 +732,60 @@ def test_every_model_in_the_policy_costs_the_same_approved_rate(stub_transport) 
         "max_cost_per_minute_usd": 0.102,
     }
     assert {entry["cost_per_minute_usd"] for entry in config["models"].values()} == {0.102}
+
+
+class _RefittingCapture(FakeCapture):
+    """A capture whose session resized its own track mid-shot, as live #15 did."""
+
+    def capture(self, **kwargs) -> FrameFit:
+        super().capture(**kwargs)
+        return FrameFit(
+            frames=180,
+            frames_resized=54,
+            from_sizes=["1280x704"],
+            to_size="1280x720",
+        )
+
+
+def test_a_mid_shot_frame_resize_is_a_warning_not_a_failed_shot(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    provider = _provider(stub_transport(_happy_responses()), capture=_RefittingCapture())
+
+    result = provider.generate(_request(tmp_path))
+
+    assert result.fit is not None
+    assert result.fit.frames_resized == 54
+    assert result.fit.from_sizes == ["1280x704"]
+    assert result.fit.to_size == "1280x720"
+    assert any("resized 54 of 180 frames" in warning for warning in result.warnings)
+
+
+def test_a_steady_session_records_no_refit(stub_transport, tmp_path: pathlib.Path) -> None:
+    provider = _provider(stub_transport(_happy_responses()))
+
+    result = provider.generate(_request(tmp_path))
+
+    assert result.fit is None
+    assert result.warnings == []
+
+
+def test_the_sdk_runner_returns_the_frame_fit(tmp_path: pathlib.Path) -> None:
+    runner = SdkCaptureRunner(reactor_class=FakeReactor, fps=30, grace_seconds=5.0)
+
+    fit = runner.capture(
+        session_id="sess-1",
+        jwt="jwt-1",
+        model="reactor/helios",
+        prompt=PROMPT,
+        prompt_command="set_prompt",
+        start_command="start",
+        references=[],
+        seconds=0.2,
+        output=tmp_path / "steady.mp4",
+        max_session_seconds=90,
+    )
+
+    assert fit is not None
+    assert fit.frames_resized == 0
+    assert fit.to_size == "48x28"

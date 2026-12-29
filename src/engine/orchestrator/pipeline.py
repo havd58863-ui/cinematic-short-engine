@@ -11,6 +11,7 @@ stops the run with its written reason.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
@@ -95,13 +96,17 @@ from engine.visuals.shots import (
     ShotError,
     ShotProvider,
     ShotRequest,
+    ShotResult,
     StubShotProvider,
 )
 from engine.visuals.style import StyleIsolationError
 from engine.visuals.upscale import (
+    TARGET_HEIGHT,
+    TARGET_WIDTH,
     UpscaleError,
     Upscaler,
     build_upscaler,
+    needs_upscale,
 )
 
 REQUEST_NAME = "pipeline_request.json"
@@ -415,6 +420,66 @@ def _stage_voice(ctx: PipelineContext) -> StageOutcome:
     )
 
 
+REUSE_DURATION_TOLERANCE_SECONDS = 0.35
+
+
+def _prompt_digest(prompt: str) -> str:
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+
+def _shot_record(path: pathlib.Path) -> dict[str, Any] | None:
+    """The sidecar written beside a paid shot: its own proof of what it is."""
+    sidecar = path.with_suffix(".json")
+    if not sidecar.is_file():
+        return None
+    try:
+        record = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _write_shot_record(path: pathlib.Path, result: ShotResult, shot: Any) -> None:
+    """Record a paid shot next to itself, so a crash later in the stage cannot orphan it."""
+    _write_json(
+        path.with_suffix(".json"),
+        {**result.model_dump(mode="json"), "prompt_sha256": _prompt_digest(shot.prompt)},
+    )
+
+
+def _reusable_shot(
+    path: pathlib.Path,
+    shot: Any,
+    *,
+    upscaler: Upscaler | None = None,
+) -> ShotResult | None:
+    """A shot already on disk that passed its checks: never pay to render it twice.
+
+    The sidecar beside the clip is the record, not `shots.json`: a run that dies at shot 12
+    never writes `shots.json`, and eleven paid files would otherwise be orphaned. Reuse needs
+    the same prompt and duration, and a file still below the master size is regenerated
+    rather than kept at the pre-upscale size.
+    """
+    record = _shot_record(path)
+    if record is None or not path.is_file():
+        return None
+    if record.pop("prompt_sha256", None) != _prompt_digest(shot.prompt):
+        return None
+    check = check_shot(str(path))
+    if not check.ok:
+        return None
+    if upscaler is not None and check.width is not None and check.height is not None:
+        if needs_upscale(check.width, check.height, (TARGET_WIDTH, TARGET_HEIGHT)):
+            return None
+    try:
+        recorded = ShotResult.model_validate({**record, "path": str(path), "check": check})
+    except ValueError:
+        return None
+    if abs(recorded.duration_seconds - float(shot.duration_seconds)) > REUSE_DURATION_TOLERANCE_SECONDS:
+        return None
+    return recorded.model_copy(update={"path": str(path), "check": check, "reused": True})
+
+
 def _stage_generation(ctx: PipelineContext) -> StageOutcome:
     stage = StageName.GENERATION
     storyboard = Storyboard.model_validate(_read_json(ctx.output / STORYBOARD_NAME))
@@ -429,15 +494,24 @@ def _stage_generation(ctx: PipelineContext) -> StageOutcome:
             return _failed(stage, f"references failed: {exc}")
 
     (ctx.output / SHOTS_DIR).mkdir(parents=True, exist_ok=True)
-    results = []
+    results: list[ShotResult] = []
     upscaled = 0
+    reused = 0
     for shot in storyboard.shots:
+        path = ctx.output / SHOTS_DIR / f"{shot.name}.mp4"
+        kept = (
+            _reusable_shot(path, shot, upscaler=ctx.upscaler) if ctx.request.resume else None
+        )
+        if kept is not None:
+            reused += 1
+            results.append(kept)
+            continue
         request = ShotRequest(
             account=ctx.request.account,
             shot_id=shot.name,
             prompt=shot.prompt,
             duration_seconds=shot.duration_seconds,
-            output_path=ctx.output / SHOTS_DIR / f"{shot.name}.mp4",
+            output_path=path,
             references=references_for_shot(references, shot.name),
         )
         try:
@@ -452,6 +526,7 @@ def _stage_generation(ctx: PipelineContext) -> StageOutcome:
             result = result.model_copy(update=update)
         except (ShotError, MediaError, UpscaleError, StyleIsolationError) as exc:
             return _failed(stage, f"shot {shot.name} failed: {exc}")
+        _write_shot_record(path, result, shot)
         results.append(result)
 
     _write_json(ctx.output / SHOTS_NAME, [result.model_dump(mode="json") for result in results])
@@ -466,8 +541,10 @@ def _stage_generation(ctx: PipelineContext) -> StageOutcome:
     artifacts = [SHOTS_NAME, *(f"{SHOTS_DIR}/{result.shot_id}.mp4" for result in results)]
     if references:
         artifacts.insert(1, REFERENCES_NAME)
-    spent = sum(result.estimated_usd or 0.0 for result in results)
+    # Only shots this run paid for: a reused file's cost belongs to the run that made it.
+    spent = sum(result.estimated_usd or 0.0 for result in results if not result.reused)
     warnings = sum(len(result.warnings) for result in results)
+    refits = [result.fit for result in results if result.fit is not None]
     models: dict[str, int] = {}
     for result in results:
         models[result.model or "unknown"] = models.get(result.model or "unknown", 0) + 1
@@ -487,6 +564,14 @@ def _stage_generation(ctx: PipelineContext) -> StageOutcome:
                 "references": len(references),
                 "upscaled": upscaled,
                 "spent_usd": round(spent, 4),
+                # Shots kept from disk, and frames resized because the session changed
+                # its own frame size mid-shot: both explain a run nobody re-watched.
+                "reused": reused,
+                "refit_shots": len(refits),
+                "refit_frames": sum(fit.frames_resized for fit in refits),
+                "refit_sizes": json.dumps(
+                    sorted({size for fit in refits for size in fit.from_sizes})
+                ),
                 "skipped_references": sum(len(result.skipped_references) for result in results),
                 "reference_warnings": warnings,
                 # The model each shot really ran on, and any capacity switch, travel with

@@ -250,6 +250,7 @@ def test_the_run_outputs_are_uploaded_even_after_a_failure(workflow: dict) -> No
         "edl.json",
         "cues.json",
         "shots.json",
+        "shots/",
         "music.json",
         "sfx.json",
         "approvals.jsonl",
@@ -265,12 +266,19 @@ def test_the_artifact_paths_never_collapse_to_the_filesystem_root(workflow: dict
     assert all(not path.startswith("/") for path in paths)
     assert all(not path.startswith("#") for path in paths)
     run_files = [path for path in paths if not path.startswith("${{ runner.temp }}")]
-    assert len(run_files) == 15
+    assert len(run_files) == 16
     assert "${{ env.RUN_DIR || 'runs/manual-run' }}/final.mp4" in run_files
     assert "${{ env.RUN_DIR || 'runs/manual-run' }}/script.json" in run_files
     assert "${{ env.RUN_DIR || 'runs/manual-run' }}/voice_mastered.wav" in run_files
     assert "${{ env.RUN_DIR || 'runs/manual-run' }}/references/" in run_files
-    partly_built = ("storyboard.json", "edl.json", "cues.json", "shots.json", "music.json")
+    partly_built = (
+        "storyboard.json",
+        "edl.json",
+        "cues.json",
+        "shots.json",
+        "shots/",
+        "music.json",
+    )
     audit = ("sfx.json", "approvals.jsonl")
     for name in (*partly_built, *audit):
         assert f"${{{{ env.RUN_DIR || 'runs/manual-run' }}}}/{name}" in run_files
