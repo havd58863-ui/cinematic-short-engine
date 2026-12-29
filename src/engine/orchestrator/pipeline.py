@@ -40,6 +40,7 @@ from engine.brain.gemini import API_KEY_ENVS, GeminiClient, GeminiWriterError
 from engine.brain.ollama import OllamaClient, OllamaError
 from engine.brain.stub import PreparedScriptClient, StubScriptClient
 from engine.brain.writing import ScriptWriter, WritingFailed, script_text
+from engine.config import load_default_brief
 from engine.contracts import (
     EDL,
     AccountId,
@@ -136,11 +137,7 @@ class PipelineRequest(StrictModel):
     account: AccountId = AccountId.PSYCHOLOGY
     output_dir: pathlib.Path
     run_id: str = Field(default="pipeline-local", min_length=4, max_length=120)
-    brief: str = Field(
-        default="Why waiting for certainty quietly becomes the decision.",
-        min_length=8,
-        max_length=4000,
-    )
+    brief: str | None = Field(default=None, min_length=8, max_length=4000)
     # None = publish run that follows the 70-90 s narration; 5-8 = technical test clip.
     duration_seconds: float | None = Field(default=None, ge=5, le=8)
     offline: bool = True
@@ -193,6 +190,16 @@ def _read_cues(path: pathlib.Path) -> list[SubtitleCue]:
 
 def _write_json(path: pathlib.Path, payload: Any) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def resolve_brief(request: PipelineRequest) -> str:
+    """The brief a run writes from: the one it was given, or the account's own default.
+
+    The default lives in `config/accounts/<account>.yaml`, so an empty `--brief` can
+    never hand one account the other's idea.
+    """
+    explicit = (request.brief or "").strip()
+    return explicit if explicit else load_default_brief(request.account)
 
 
 def _gemini_key_available() -> bool:
@@ -253,7 +260,9 @@ def _writer_metrics(ctx: PipelineContext) -> dict[str, Any]:
 def _stage_script(ctx: PipelineContext) -> StageOutcome:
     stage = StageName.SCRIPT
     try:
-        draft = ScriptWriter(ctx.script_client, account=ctx.request.account).write(ctx.request.brief)
+        draft = ScriptWriter(ctx.script_client, account=ctx.request.account).write(
+            resolve_brief(ctx.request)
+        )
     except (WritingFailed, OllamaError, GeminiWriterError) as exc:
         hint = (
             " (no Ollama server? use --script-mode stub, or --script-mode file --script-file <path>)"
@@ -703,7 +712,8 @@ def _echo(request: PipelineRequest) -> dict[str, Any]:
     return {
         "account": request.account.value,
         "run_id": request.run_id,
-        "brief": request.brief,
+        "brief": resolve_brief(request),
+        "brief_source": "request" if (request.brief or "").strip() else "account_default",
         "duration_seconds": request.duration_seconds,
         "offline": request.offline,
         "references": request.references,

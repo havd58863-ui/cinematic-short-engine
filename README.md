@@ -20,7 +20,9 @@
 
 ## الأسلوب الفني والموسيقى المرخّصة
 
-- **POETIC STILLNESS** دليل فني واحد مربوط بـ `account_01_psychology` فقط: النص المرجعي `config/style_guide/account_01_psychology/POETIC_STILLNESS_STYLE_SUMMARY_AR.md`، والقواعد المهيكلة في `config/style_guide/account_01_psychology/style.yaml`. الحساب الثاني بلا دليل، وأي مطالبة تحمل بصمة الحساب الآخر تُرفض قبل التوليد (`engine.visuals.style`).
+- **دليلان فنيان، واحد لكل حساب:** **POETIC STILLNESS** لـ`account_01_psychology` (النص `config/style_guide/account_01_psychology/POETIC_STILLNESS_STYLE_SUMMARY_AR.md`، والقواعد في `style.yaml`)، و**LANTERN ANIME — Emberlit Painterly Anime** لـ`account_02_storytelling` (النص `config/style_guide/account_02_storytelling/LANTERN_ANIME_STYLE_GUIDE.md`، والقواعد في `style.yaml`): أنمي سينمائي شبه واقعي بخامات دافئة (خشب/صوف/نحاس/زجاج/ورق/بخار)، وإضاءة عملية 4:1 من فانوس أو شمعة أو نافذة قطار مقابل ليل `night slate`، ولوحة `lantern amber`/`wool cream`/`barn red`/`spruce green` بلا مفردات الحساب الأول. كل دليل مربوط بحسابه في المحمّل (`engine.config`)، وأي مطالبة تحمل بصمة الحساب الآخر تُرفض قبل التوليد (`engine.visuals.style`).
+- **الحوار بلا مزامنة شفاه:** الدليل الثاني يفرض التأطير الذكي — من خلف الكتف، ظل دافئ، بروفايل جانبي، لقطات أيدٍ وأغراض، ولقطات رد فعل (عيون وإصغاء) — ويمنع نيون وجزيئات السحر المتوهجة والواقعية المفرطة المؤدية إلى Uncanny Valley.
+- **`--brief` اختياري:** عند تركه فارغًا يكتب كل حساب من فكرته الافتراضية في `config/accounts/<account>.yaml` (`default_brief`)، فلا يستعير حساب فكرة الآخر؛ و`pipeline_request.json` يسجّل الـbrief المستخدم ومصدره (`request` أو `account_default`).
 - كل فقرة منطوقة لها مشهدها الخاص: الإخراج يرفض خطة تُترك فيها فقرة بلا مشهد.
 - الموسيقى والمؤثرات لا تُولَّد: تُجلب من كتالوجات مجانية (Openverse / Jamendo / Freesound) وفق `config/audio_assets.yaml`، ويُفحص الترخيص (CC0 / PDM / BY / BY-SA فقط) ثم يُحفظ الملف محليًا مع سجل الحقوق في `music.json` و`sfx.json`. بلا شبكة أو مفتاح أو ترخيص مناسب يُسلَّم الفيديو بلا موسيقى ويُكتب السبب.
 - الموسيقى الخلفية عند −20 dB مع ducking جانبي تحت الصوت، وfade في البداية والنهاية. الانتقالات `xfade` تقع عند حدود القطع فلا تُقصّر المدة.
