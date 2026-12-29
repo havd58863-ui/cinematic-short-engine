@@ -1,0 +1,117 @@
+schema_version: 1
+# دستور فني بصري واحد، مربوط بحساب واحد فقط. `account` أدناه ليس وصفاً: محمّل
+# الإعدادات يرفض الملف إذا خالف اسم المجلد، فلا يمكن قراءته لحساب آخر.
+# Account-bound on purpose: the loader refuses this file for any other account id.
+account: account_01_psychology
+id: poetic_stillness
+name: "Poetic Stillness — Luminous Contemplative Cinema"
+tagline: "اجعل المشاهد يشعر بالحقيقة قبل أن يفهمها."
+source_document: POETIC_STILLNESS_STYLE_SUMMARY_AR.md
+
+emotional_goal: >-
+  Give the viewer stillness, quiet wonder and reflection, then lead them to a
+  psychological clarity or an emotional discovery — never through visual noise.
+
+visual_principles:
+  - "Poetic realism: frames that look like stills from a live-action feature film."
+  - "Light as a silent narrator: soft directional daylight, sun rays, reflections."
+  - "Calm luminous color: warm ivory, earthy stone, muted sage, mineral blue, honey-gold."
+  - "Clear balanced composition: intentional negative space, layered depth, leading lines."
+  - "Shot-size variety: expansive wide, intimate medium, meaningful macro detail."
+  - "Justified camera movement: locked-off, extremely slow dolly, gentle lateral track."
+  - "Natural cinematic texture: real skin and materials, natural depth of field, fine grain."
+
+signature_light_thread: >-
+  The Luminous Thread: one line of light, a reflection, a beam through a window, a
+  glint in the eye or light behind a door. It guides the eye and marks the shift from
+  confusion to recognition; it is never decoration.
+
+rhythm:
+  beats: [ambiguity, immersion, discovery, clarity, release]
+  visual_change_seconds: [2, 4]
+  shot_block_seconds: [6, 10]
+  cut_policy: "Meaningful change inside the image or the sound, never constant fast cutting."
+  slow_motion: "Restrained; only where it serves the feeling."
+
+lighting:
+  quality: "Soft directional natural light; sun rays, window light, reflections on water and glass."
+  contrast: "Controlled; detailed shadows and luminous but unclipped highlights."
+  key_direction: "Motivated from one side; the light reveals meaning gradually."
+  practicals: "Warm honey-gold practical accents only, never neon."
+  highlights: "Luminous but controlled with a refined roll-off."
+  shadows: "Gentle and detailed; nothing crushed to black."
+
+palette:
+  base: [warm ivory, earthy stone, muted sage, mineral blue]
+  accents: [honey-gold]
+  saturation: "Moderate and restrained; no oversaturation."
+  grade: "Natural cinematic color, teal-and-orange grading forbidden."
+  monochrome_rules: "Never rely on one moody blue/orange look; vary environments per topic."
+
+camera:
+  angles: [eye_level, low_angle_reverence, natural_framing_through_doorway, reflective_surface]
+  allowed_moves: [locked_off, ultra_slow_dolly_in, gentle_lateral_track, delicate_focus_pull]
+  forbidden_moves: [whip_pan, handheld_shake, fast_zoom, gratuitous_crane, arbitrary_spin]
+  framing: "Elegant negative space, layered foreground/midground/background, meaningful silhouettes."
+  movement_rule: "Movement must serve the feeling or the story; the environment may move instead."
+
+lenses:
+  wide: "Expansive environmental wides that produce quiet wonder."
+  normal: "Intimate character medium shots with natural perspective."
+  macro: "Tactile macro details that carry symbolic weight."
+  depth_of_field: "Natural optical depth; realistic focus falloff, no digital bokeh mush."
+
+textures:
+  - "Real skin with pores and imperfections, never plastic."
+  - "Organic materials: linen, wood, stone, water, leaves, dust in light."
+  - "Fine organic film grain and restrained halation."
+  - "Authentic environmental texture; no digital sharpening."
+
+sound_world:
+  narrator: "Calm, natural, intimate, clearly audible; no declamatory performance."
+  ambience: "Organic environment: air, water, rain, leaves, footsteps, breathing, cloth."
+  music: "Sparse original score: tactile piano, soft ambient layers, quiet strings."
+  silence: "Used deliberately at moments of discovery; never fill every second."
+  sfx_policy: "Only real recorded sounds; generated sine/aevalsrc effects are forbidden."
+
+forbidden:
+  - "Generic motivational templates and familiar stock footage."
+  - "Permanent fog/sea/shadow reliance and oversaturated teal-and-orange."
+  - "Unjustified neon lighting and oversaturated color."
+  - "Showy or fast camera moves with no narrative function."
+  - "Fast cutting only to grab attention; excessive slow motion."
+  - "Glowing particles, magic effects and decorative visual clutter."
+  - "Plastic skin, harsh digital sharpening, strong bloom, chaotic frames."
+  - "Ready-made motivational music or a score that never leaves room for silence."
+
+# الحروف التي تكشف هذا الأسلوب: أي برومبت لحساب آخر يحتويها = تسرّب مرفوض.
+isolation_markers:
+  - "poetic stillness"
+  - "luminous contemplative"
+  - "the luminous thread"
+  - "muted sage"
+  - "mineral blue"
+  - "honey-gold"
+  - "warm ivory"
+
+prompt:
+  prefix: >-
+    Poetic Stillness — luminous contemplative realism: every frame is a carefully
+    composed moment from a poetic live-action feature film. Soft directional natural
+    light, delicate atmospheric depth, luminous but controlled highlights, gentle
+    detailed shadows, restrained palette of warm ivory, earthy stone, muted sage,
+    mineral blue with subtle honey-gold accents. Elegant negative space, layered
+    foregrounds, meaningful silhouettes, balanced visual geometry. Realistic skin,
+    organic materials, natural optical depth, fine organic film grain and restrained
+    halation. Observational cinematography: locked-off composition, extremely subtle
+    dolly, restrained lateral tracking, delicate focus transitions. One meaningful
+    visual metaphor per scene; light acts as a silent narrative presence; make the
+    viewer feel the meaning before it is explained.
+  negative: >-
+    Generic motivational stock footage, oversaturated teal-and-orange grading,
+    artificial neon, excessive fog, aggressive camera movements, frantic cutting,
+    exaggerated slow motion, artificial glowing particles, plastic-looking skin,
+    excessive bloom, decorative visual clutter, harsh digital sharpening,
+    meaningless spectacle, repetitive compositions, artificial expressions,
+    inconsistent character identity, distorted hands, warped architecture,
+    random camera motion.

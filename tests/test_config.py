@@ -5,9 +5,11 @@ import pytest
 import yaml
 
 from engine.config import (
+    ACCOUNT_FILES,
     ConfigError,
     list_accounts,
     load_account,
+    load_audio_assets_config,
     load_cross_account_terms,
     load_models_config,
     load_quality_gates_config,
@@ -41,6 +43,7 @@ def test_configuration_validation_passes() -> None:
         "quality_gates": 1,
         "reactor": 1,
         "references": 1,
+        "audio_assets": 1,
     }
     assert result["reactor"]["default_model"] == "reactor/longlive-v2"
     assert result["references"]["default_model"] == "@cf/black-forest-labs/flux-2-klein-4b"
@@ -79,6 +82,39 @@ def test_models_config_rejects_unpinned_selection(config_copy: pathlib.Path) -> 
     _rewrite(path, mutate)
     with pytest.raises(ConfigError, match="pinned by digest"):
         load_models_config(config_copy)
+
+
+def test_audio_assets_config_keeps_the_bed_under_the_voice() -> None:
+    assets = load_audio_assets_config()
+    assert assets["music"]["bed_gain_db"] == -20.0
+    assert assets["music"]["ducking"] == "sidechain"
+    assert set(assets["licenses"]["allow"]) == {"cc0", "pdm", "by", "by-sa"}
+    assert "by-nc" in assets["licenses"]["forbid"]
+    assert set(assets["music"]["queries"]) == set(ACCOUNT_FILES)
+    assert set(assets["sfx"]["cues"]) <= set(ACCOUNT_FILES)
+
+
+def test_audio_assets_config_rejects_a_loud_bed(config_copy: pathlib.Path) -> None:
+    path = config_copy / "audio_assets.yaml"
+
+    def mutate(document: dict) -> None:
+        document["music"]["bed_gain_db"] = -8
+
+    _rewrite(path, mutate)
+    with pytest.raises(ConfigError, match="bed_gain_db"):
+        load_audio_assets_config(config_copy)
+
+
+def test_audio_assets_config_rejects_a_non_commercial_licence(config_copy: pathlib.Path) -> None:
+    path = config_copy / "audio_assets.yaml"
+
+    def mutate(document: dict) -> None:
+        document["licenses"]["allow"] = ["cc0", "by-nc"]
+        document["licenses"]["forbid"] = ["sampling+"]
+
+    _rewrite(path, mutate)
+    with pytest.raises(ConfigError, match="commercially usable"):
+        load_audio_assets_config(config_copy)
 
 
 def test_voices_config_covers_both_accounts() -> None:

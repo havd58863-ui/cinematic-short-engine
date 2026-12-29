@@ -263,3 +263,68 @@ def test_a_locked_model_stops_on_a_credential_error(tmp_path: pathlib.Path, stub
         )
 
     assert len(stub.calls) == 1
+
+
+def test_mastering_keeps_the_whole_performance_and_adds_a_tail(
+    tmp_path: pathlib.Path, make_tone: Callable[..., pathlib.Path]
+) -> None:
+    from engine.audio.library import probe_audio
+
+    spoken = make_tone(tmp_path / "line.wav", 2.0)
+
+    result = master_audio(spoken, tmp_path / "mastered.wav")
+
+    assert result.tail_pad_seconds == pytest.approx(0.6)
+    assert result.fade_out_seconds == pytest.approx(0.15)
+    assert result.duration_seconds == pytest.approx(2.6, abs=0.02)
+    assert probe_audio(pathlib.Path(result.path)) == pytest.approx(2.6, abs=0.05)
+
+
+def test_the_mastering_chain_pads_then_fades_and_never_trims_the_end(
+    tmp_path: pathlib.Path, make_tone: Callable[..., pathlib.Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import engine.audio.mastering as mastering
+
+    spoken = make_tone(tmp_path / "line.wav", 2.0)
+    real = mastering.run_media_command
+    commands: list[list[str]] = []
+
+    class Stop(Exception):
+        pass
+
+    def record(command, cwd=None):
+        if "null" in command:  # the loudness measurement pass runs for real
+            return real(command, cwd=cwd)
+        commands.append(list(command))
+        raise Stop
+
+    monkeypatch.setattr(mastering, "run_media_command", record)
+
+    with pytest.raises(Stop):
+        master_audio(spoken, tmp_path / "mastered.wav")
+
+    command = commands[0]
+    chain = command[command.index("-af") + 1]
+    assert "apad=pad_dur=0.600" in chain
+    assert "afade=t=out:st=2.450:d=0.150" in chain
+    # No back-end cut and no silenceremove: the closing word is spoken in full.
+    assert "silenceremove" not in chain
+    assert "atrim" not in chain
+    assert "-t" not in command
+    assert "-shortest" not in command
+
+
+def test_the_stub_voice_is_not_cut_to_a_strict_length(tmp_path: pathlib.Path) -> None:
+    from engine.audio.library import probe_audio
+    from engine.audio.providers import StubTTSProvider
+
+    request = VoiceRequest(
+        account=PSYCH,
+        text="Move first. The certainty follows.",
+        output_path=tmp_path / "stub.wav",
+        seconds=1.5,
+    )
+
+    StubTTSProvider().synthesize(request)
+
+    assert probe_audio(request.output_path) == pytest.approx(1.5, abs=0.02)

@@ -212,6 +212,7 @@ def run_quality_gates(
     allow_silence: bool = False,
     black_min_seconds: float = 0.1,
     silence_min_seconds: float = 0.5,
+    intentional_tail_seconds: float = 0.0,
 ) -> QualityReport:
     """Check one file against the house gates; every violation is named."""
     gates = quality or load_quality_gates_config()
@@ -270,6 +271,17 @@ def run_quality_gates(
     )
 
     silence = detect_silence_spans(media, min_duration=silence_min_seconds)
+    if intentional_tail_seconds > 0 and silence:
+        # The master keeps a deliberate tail after the last word; only silence that
+        # reaches into it is exempt, and anything before it is still a dead gap.
+        tail_start = probe.duration_seconds - intentional_tail_seconds
+        clipped: list[tuple[float, float]] = []
+        for start, end in silence:
+            if end <= tail_start + 0.02:
+                clipped.append((start, end))
+            elif start < tail_start - 0.02:
+                clipped.append((start, round(tail_start, 3)))
+        silence = clipped
     silence_ok = allow_silence or not silence
     check(
         "dead_silence",

@@ -1,0 +1,54 @@
+schema_version: 1
+# Licensed background audio: one policy for music beds and real recorded SFX.
+# Nothing here generates a sound: every asset is searched, licence-checked and
+# stored locally before ffmpeg mixes it. A run with no network, no free licence
+# or no matching asset simply ships without music/SFX and records why.
+licenses:
+  # Commercial use is allowed for these; the attribution fields are written into
+  # the manifest beside the file so the credit travels with the video.
+  allow: [cc0, pdm, by, by-sa]
+  forbid: [by-nc, by-nc-sa, by-nd, by-nc-nd, sampling+]
+
+openverse:
+  # Openverse aggregates CC/PD audio and needs no key for anonymous search.
+  base_url: https://api.openverse.org/v1
+  timeout_seconds: 30
+  page_size: 5
+
+jamendo:
+  # Jamendo needs a free client id; without it the provider is skipped by name.
+  base_url: https://api.jamendo.com/v3.0
+  client_id_env: JAMENDO_CLIENT_ID
+
+freesound:
+  # Freesound needs a free API token; preview files are the downloadable artefact.
+  base_url: https://freesound.org/apiv2
+  token_env: FREESOUND_API_KEY
+
+music:
+  providers: [openverse, jamendo]
+  min_seconds: 20
+  # The bed sits well under the narrator; the sidechain pulls it down further
+  # wherever the voice is present, so a word is never masked.
+  bed_gain_db: -20
+  fade_in_seconds: 1.2
+  fade_out_seconds: 1.5
+  ducking: sidechain          # sidechain | static
+  accounts:
+    account_01_psychology:
+      query: "cinematic ambient piano strings dark minimal"
+    account_02_storytelling:
+      query: "storybook orchestral wonder nostalgic"
+
+sfx:
+  providers: [freesound, openverse]
+  # Real recorded cues only. Each account declares the ones its identity allows.
+  gain_db:
+    whoosh: -14
+    impact: -10
+  accounts:
+    account_01_psychology:
+      whoosh: "whoosh transition air"
+      impact: "soft cinematic impact thud"
+    account_02_storytelling:
+      whoosh: "whoosh transition air"

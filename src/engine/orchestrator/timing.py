@@ -13,7 +13,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from engine.contracts import AccountId
 from engine.edit.render import MediaError, require_binary, run_media_command
+from engine.visuals.style import apply_style
 
 PUBLISH_MIN_SECONDS = 70.0
 PUBLISH_MAX_SECONDS = 90.0
@@ -105,16 +107,44 @@ def _snap(seconds: float) -> float:
     return round(round(seconds * FPS) / FPS, 3)
 
 
-def _prompt(script: Mapping[str, Any], visual: str, beat: str, text: str) -> str:
-    base = visual or f"{beat.replace('_', ' ')} beat: {text}"
+def _prompt(
+    script: Mapping[str, Any],
+    visual: str,
+    beat: str,
+    text: str,
+    account: str | AccountId | None = None,
+) -> str:
+    """One shot prompt that names this beat's own line, whatever the references are."""
+    line = f'The {beat.replace("_", " ")} beat says: "{sanitize(text, 600)}".'
+    base = f"{visual}. {line}" if visual else line
     setting = script.get("visual_metaphor") or script.get("world")
     if setting:
-        base = f"{base}. Setting: {setting}"
-    return sanitize(base, 1900)
+        base = f"{base} Setting: {sanitize(str(setting), 300)}"
+    return apply_style(sanitize(base, 1900), account) if account else sanitize(base, 1900)
+
+
+def beats_without_shots(
+    script: Mapping[str, Any], fields: Sequence[str], shots: Sequence[Shot]
+) -> list[str]:
+    """Spoken beats that carry words but no shot of their own.
+
+    A capacity switch to the no-reference model still needs one independent shot per
+    paragraph, so the direction stage refuses a plan that leaves a beat uncovered.
+    """
+    covered = {shot.beat for shot in shots}
+    return [
+        field
+        for field in fields
+        if str(script.get(field, "")).strip() and field not in covered
+    ]
 
 
 def test_clip(
-    script: Mapping[str, Any], beats: Sequence[str], total: float
+    script: Mapping[str, Any],
+    beats: Sequence[str],
+    total: float,
+    *,
+    account: str | AccountId | None = None,
 ) -> tuple[list[Shot], list[Caption]]:
     """The short technical clip: one shot and one caption per picked beat."""
     visuals, headlines = _visual_prompts(script), _headlines(script)
@@ -124,7 +154,7 @@ def test_clip(
         start = round(segment * index, 3)
         duration = segment if index < len(beats) - 1 else round(total - start, 3)
         text = sanitize(script.get(beat, ""))
-        prompt = _prompt(script, visuals.get(beat, ""), beat, text)
+        prompt = _prompt(script, visuals.get(beat, ""), beat, text, account)
         shots.append(Shot(f"shot_{index + 1:02d}_{beat}", beat, prompt, start, duration))
         caption = f"{headlines[index]}\n{text}"[:200] if index < len(headlines) else text
         captions.append(Caption(round(start + 0.2, 3), round(start + duration - 0.2, 3), caption))
@@ -132,7 +162,11 @@ def test_clip(
 
 
 def publish_cut(
-    script: Mapping[str, Any], fields: Sequence[str], total: float
+    script: Mapping[str, Any],
+    fields: Sequence[str],
+    total: float,
+    *,
+    account: str | AccountId | None = None,
 ) -> tuple[list[Shot], list[Caption]]:
     """Share the timeline between beats by word count: ~8 s shots, short captions."""
     visuals, headlines = _visual_prompts(script), _headlines(script)
@@ -149,7 +183,7 @@ def publish_cut(
         parts = max(1, math.ceil((end - start) / SHOT_SECONDS))
         edges = [_snap(start + (end - start) * i / parts) for i in range(parts + 1)]
         for part, (left, right) in enumerate(zip(edges, edges[1:], strict=False), start=1):
-            prompt = _prompt(script, visual, beat, " ".join(items))
+            prompt = _prompt(script, visual, beat, " ".join(items), account)
             if parts > 1:
                 prompt = f"{prompt}. New angle {part} of {parts}"
             name = f"shot_{len(shots) + 1:02d}_{beat}"
