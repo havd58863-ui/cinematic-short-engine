@@ -69,6 +69,15 @@ class ShotRequest(StrictModel):
     references: list[pathlib.Path] = Field(default_factory=list, max_length=MAX_REFERENCES)
 
 
+class FrameFit(StrictModel):
+    """What one shot had to do to keep a single frame size for the whole file."""
+
+    frames: int = Field(ge=0)
+    frames_resized: int = Field(default=0, ge=0)
+    from_sizes: list[str] = Field(default_factory=list)
+    to_size: str
+
+
 class ShotResult(StrictModel):
     shot_id: str
     path: str
@@ -83,6 +92,10 @@ class ShotResult(StrictModel):
     fallback_reason: str | None = None
     warnings: list[str] = Field(default_factory=list)
     upscale: UpscaleResult | None = None
+    # Set when a frame size change mid-shot was absorbed instead of aborting the shot.
+    fit: FrameFit | None = None
+    # A shot this run kept from disk and did not pay for again.
+    reused: bool = False
 
 
 class ShotProvider(Protocol):
@@ -105,7 +118,7 @@ class CaptureRunner(Protocol):
         seconds: float,
         output: pathlib.Path,
         max_session_seconds: float,
-    ) -> None: ...
+    ) -> FrameFit | None: ...
 
 
 def _already_ended(message: str) -> bool:
@@ -229,6 +242,10 @@ def _frame_geometry(frame: Any) -> tuple[int, int, int]:
             f"Reactor delivered a frame with shape {shape!r}; expected (height, width, channels)"
         )
     height, width, channels = (int(value) for value in shape)
+    if height <= 0 or width <= 0:
+        raise ShotError(
+            f"Reactor delivered an empty {width}x{height} frame; a shot needs real pixels"
+        )
     dtype = getattr(frame, "dtype", None)
     if dtype is not None and str(dtype) != "uint8":
         raise ShotError(
@@ -240,6 +257,34 @@ def _frame_geometry(frame: Any) -> tuple[int, int, int]:
             "expected RGB (3) or RGBA (4)"
         )
     return height, width, channels
+
+
+def _fit_frame(frame: Any, height: int, width: int) -> Any:
+    """Stretch one frame to the shot's frame size with nearest-neighbour sampling.
+
+    `libx264` needs one fixed frame size for the whole file, and a session can resize
+    its track mid-shot (a live run went 1280x720 then 1280x704). Throwing the paid
+    frames away is worse than a 2% stretch, so the late frames are resampled to the
+    geometry the first frame set. numpy is already in the core image (reactor-sdk
+    delivers frames as arrays), so this adds no dependency.
+    """
+    try:
+        import numpy as np
+    except ImportError as exc:  # pragma: no cover - numpy ships in the core image
+        raise ShotError(
+            "a frame changed size mid-shot and numpy is missing, so it cannot be "
+            "resized to the shot's frame size"
+        ) from exc
+    source_height, source_width = int(frame.shape[0]), int(frame.shape[1])
+    rows = (np.arange(height) * source_height // height).clip(max=source_height - 1)
+    columns = (np.arange(width) * source_width // width).clip(max=source_width - 1)
+    try:
+        return frame[np.ix_(rows, columns)]
+    except (IndexError, TypeError, ValueError) as exc:
+        raise ShotError(
+            f"a {source_width}x{source_height} frame cannot be resized to "
+            f"{width}x{height}; expected a numpy array"
+        ) from exc
 
 
 def _frame_bytes(frame: Any, channels: int) -> bytes:
@@ -260,13 +305,14 @@ def _stderr_tail(text: str, *, lines: int = 6, limit: int = 900) -> str:
     return " | ".join(picked)[-limit:] or "(ffmpeg said nothing)"
 
 
-def _encode_frames(frames: Sequence[Any], output: pathlib.Path, *, fps: int) -> None:
+def _encode_frames(frames: Sequence[Any], output: pathlib.Path, *, fps: int) -> FrameFit:
     """Pipe the session's video frames into one H.264 file.
 
     The SDK hands over whatever the track delivers: RGB or RGBA, uint8, and sometimes an
     odd width or height. libx264 with yuv420p needs one fixed even frame size, so the
-    first frame decides the geometry, every later frame must match it, and ffmpeg pads
-    an odd size by a pixel instead of refusing the file.
+    first frame decides the geometry, ffmpeg pads an odd size by a pixel instead of
+    refusing the file, and a frame that arrives at another size is stretched to the
+    first one (the session resized its own track) instead of discarding the paid shot.
     """
     if not frames:
         raise ShotError("Encoding the shot needs at least one frame")
@@ -305,19 +351,21 @@ def _encode_frames(frames: Sequence[Any], output: pathlib.Path, *, fps: int) -> 
         stderr=subprocess.PIPE,
     )
     broken: BrokenPipeError | None = None
+    resized = 0
+    from_sizes: list[str] = []
     try:
         try:
             stdin = process.stdin
             assert stdin is not None
             for frame in frames:
                 shape = _frame_geometry(frame)
-                if shape != (height, width, channels):
-                    raise ShotError(
-                        f"Reactor changed the frame shape mid-shot: "
-                        f"{width}x{height}x{channels} then {shape[1]}x{shape[0]}x{shape[2]}; "
-                        "one shot needs one frame size"
-                    )
-                stdin.write(_frame_bytes(frame, channels))
+                if (shape[0], shape[1]) != (height, width):
+                    frame = _fit_frame(frame, height, width)
+                    resized += 1
+                    arrived = f"{shape[1]}x{shape[0]}"
+                    if arrived not in from_sizes:
+                        from_sizes.append(arrived)
+                stdin.write(_frame_bytes(frame, shape[2]))
         except BrokenPipeError as exc:
             # ffmpeg stopped reading; its stderr below says why.
             broken = exc
@@ -339,6 +387,12 @@ def _encode_frames(frames: Sequence[Any], output: pathlib.Path, *, fps: int) -> 
             process.wait()
         if process.stderr is not None:
             process.stderr.close()
+    return FrameFit(
+        frames=len(frames),
+        frames_resized=resized,
+        from_sizes=from_sizes,
+        to_size=f"{width}x{height}",
+    )
 
 
 class SdkCaptureRunner:
@@ -386,8 +440,8 @@ class SdkCaptureRunner:
         seconds: float,
         output: pathlib.Path,
         max_session_seconds: float,
-    ) -> None:
-        asyncio.run(
+    ) -> FrameFit | None:
+        return asyncio.run(
             self._capture(
                 self._load(),
                 session_id=session_id,
@@ -417,7 +471,7 @@ class SdkCaptureRunner:
         seconds: float,
         output: pathlib.Path,
         max_session_seconds: float,
-    ) -> None:
+    ) -> FrameFit:
         frames: list[Any] = []
         wanted = max(int(seconds * self._fps), 1)
         async with reactor_class(
@@ -444,7 +498,7 @@ class SdkCaptureRunner:
                 await asyncio.sleep(0.05)
         if not frames:
             raise ShotError(f"Reactor session {session_id} produced no frames")
-        _encode_frames(frames[:wanted], output, fps=self._fps)
+        return _encode_frames(frames[:wanted], output, fps=self._fps)
 
 
 def _is_ready(reactor) -> bool:
@@ -698,8 +752,9 @@ class ReactorProvider:
         except TransportError as exc:
             raise _budget_or_quota_error(slug, exc) from exc
         failure: Exception | None = None
+        fit: FrameFit | None = None
         try:
-            self._capture.capture(
+            fit = self._capture.capture(
                 session_id=session_id,
                 jwt=token,
                 model=slug,
@@ -725,6 +780,12 @@ class ReactorProvider:
         if failure is not None:
             raise failure
 
+        if fit is not None and fit.frames_resized:
+            warnings.append(
+                f"Reactor changed the frame size mid-shot ({', '.join(fit.from_sizes)} -> "
+                f"{fit.to_size}); resized {fit.frames_resized} of {fit.frames} frames to keep "
+                "one shot size"
+            )
         self._spent_usd += estimate
         return ShotResult(
             shot_id=request.shot_id,
@@ -738,6 +799,7 @@ class ReactorProvider:
             skipped_references=[str(reference) for reference in skipped],
             fallback_reason=fallback_reason,
             warnings=warnings,
+            fit=fit if fit is not None and fit.frames_resized else None,
         )
 
 

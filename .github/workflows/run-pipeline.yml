@@ -233,6 +233,8 @@ jobs:
           # starting with # would be uploaded as a file name.
           # edl/storyboard/cues/shots and music/sfx/approvals are the planning and
           # audit trail: the cut, the licensed audio credits, and who approved what.
+          # shots/ holds the clips Reactor already charged for: without them a re-run
+          # on a fresh runner can only pay for the same shot twice.
           path: |
             ${{ env.RUN_DIR || 'runs/manual-run' }}/run_manifest.json
             ${{ env.RUN_DIR || 'runs/manual-run' }}/events.jsonl
@@ -246,6 +248,7 @@ jobs:
             ${{ env.RUN_DIR || 'runs/manual-run' }}/edl.json
             ${{ env.RUN_DIR || 'runs/manual-run' }}/cues.json
             ${{ env.RUN_DIR || 'runs/manual-run' }}/shots.json
+            ${{ env.RUN_DIR || 'runs/manual-run' }}/shots/
             ${{ env.RUN_DIR || 'runs/manual-run' }}/music.json
             ${{ env.RUN_DIR || 'runs/manual-run' }}/sfx.json
             ${{ env.RUN_DIR || 'runs/manual-run' }}/approvals.jsonl
