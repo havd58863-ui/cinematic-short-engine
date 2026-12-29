@@ -11,12 +11,13 @@ import base64
 import binascii
 import os
 import pathlib
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from pydantic import Field
 
-from engine.brain.transport import Transport, TransportError, UrllibTransport
+from engine.brain.transport import Transport, TransportError, UrllibTransport, redact_secrets
 from engine.config import load_voices_config
 from engine.contracts import AccountId, StrictModel
 from engine.edit.render import require_binary, run_media_command
@@ -24,6 +25,11 @@ from engine.edit.render import require_binary, run_media_command
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 API_KEY_ENVS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 KOKORO_ENDPOINT_ENV = "KOKORO_BASE_URL"
+# 429 is a rate answer, 500/503 say the model is momentarily unavailable: the lite model
+# may still serve this text. 400/401/402/403 never will, so they stop at once.
+RETRYABLE_STATUSES = frozenset({429, 500, 503})
+DEFAULT_BACKOFF_SECONDS = 2.0
+BACKOFF_CAP_SECONDS = 30.0
 
 
 class VoiceError(RuntimeError):
@@ -48,7 +54,8 @@ class SynthesisResult(StrictModel):
     fallback_reason: str | None = None
 
 
-QUOTA_MARKERS = (
+# Only read when a transport raises without a status (a proxy page, a broken socket).
+RETRYABLE_MARKERS = (
     "429",
     "resource_exhausted",
     "quota",
@@ -56,13 +63,22 @@ QUOTA_MARKERS = (
     "rate_limit",
     "too many requests",
     "overloaded",
+    "500",
+    "503",
+    "unavailable",
+    "internal error",
+    "server error",
+    "try again",
 )
 
 
-def is_quota_error(message: str) -> bool:
-    """A 429/quota answer means the next model may still serve this text."""
-    lowered = message.lower()
-    return any(marker in lowered for marker in QUOTA_MARKERS)
+def is_retryable_error(exc: TransportError) -> bool:
+    """Whether another model may still serve this text: 429/500/503, never a bad request."""
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):
+        return status in RETRYABLE_STATUSES
+    lowered = str(exc).lower()
+    return any(marker in lowered for marker in RETRYABLE_MARKERS)
 
 
 def _decode_audio(encoded: str, source: str) -> bytes:
@@ -91,11 +107,15 @@ class GeminiTTSProvider:
         transport: Transport | None = None,
         environ: Mapping[str, str] | None = None,
         timeout: float = 90.0,
+        backoff_seconds: float = DEFAULT_BACKOFF_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._probe_order = list(config["engines"]["gemini_tts"]["model_probe_order"])
         self._transport = transport or UrllibTransport()
         self._env = os.environ if environ is None else environ
         self._timeout = timeout
+        self._backoff = backoff_seconds
+        self._sleep = sleep
 
     def api_key(self) -> str:
         for name in API_KEY_ENVS:
@@ -148,16 +168,26 @@ class GeminiTTSProvider:
                     },
                 },
             }
-            url = f"{GEMINI_ENDPOINT}/{chosen_model}:generateContent?key={api_key}"
+            # The key travels in the header, never the URL: a URL ends up in logs, alerts
+            # and exception text, and this is exactly how live #16 printed the key.
+            url = f"{GEMINI_ENDPOINT}/{chosen_model}:generateContent"
             try:
-                response = self._transport.post_json(url, payload, timeout=self._timeout)
+                response = self._transport.post_json(
+                    url,
+                    payload,
+                    timeout=self._timeout,
+                    headers={"x-goog-api-key": api_key},
+                )
             except TransportError as exc:
-                message = f"Gemini TTS request failed on {chosen_model}: {exc}"
-                if attempt < len(candidates) and is_quota_error(str(exc)):
+                message = redact_secrets(
+                    f"Gemini TTS request failed on {chosen_model}: {exc}", api_key
+                )
+                if attempt < len(candidates) and is_retryable_error(exc):
                     notes.append(message)
+                    self._sleep(self._retry_delay(attempt))
                     continue
                 if notes:
-                    raise VoiceError("; ".join([*notes, message])) from exc
+                    raise VoiceError(redact_secrets("; ".join([*notes, message]), api_key)) from exc
                 raise VoiceError(message) from exc
             audio = _decode_audio(_inline_audio(response), "Gemini TTS")
             return SynthesisResult(
@@ -168,9 +198,15 @@ class GeminiTTSProvider:
                 bytes_written=_write(request, audio),
                 model=chosen_model,
                 attempts=attempt,
-                fallback_reason="; ".join(notes) or None,
+                fallback_reason=redact_secrets("; ".join(notes), api_key) or None,
             )
-        raise VoiceError("; ".join(notes) or "Gemini TTS has no candidate model")
+        raise VoiceError(
+            redact_secrets("; ".join(notes), api_key) or "Gemini TTS has no candidate model"
+        )
+
+    def _retry_delay(self, attempt: int) -> float:
+        """A short, growing wait: the lite model is a different model, not a new quota."""
+        return min(self._backoff * attempt, BACKOFF_CAP_SECONDS)
 
 
 def _inline_audio(response: Mapping[str, Any]) -> str:

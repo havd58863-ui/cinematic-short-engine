@@ -14,6 +14,8 @@ from typing import Any
 
 import yaml
 
+from engine.contracts import AccountId
+
 ACCOUNT_FILES: dict[str, str] = {
     "account_01_psychology": "account_01_psychology.yaml",
     "account_02_storytelling": "account_02_storytelling.yaml",
@@ -817,6 +819,18 @@ def load_reactor_config(config_dir: str | pathlib.Path | None = None) -> dict[st
             "reactor.yaml#video.capacity_fallback.phrases must name a capacity shortage; a loose "
             "phrase could turn a quota or payment answer into a silent model switch"
         )
+    raw_locked = fallback.get("locked_accounts") or []
+    locked_accounts = (
+        _string_list(raw_locked, "reactor.yaml#video.capacity_fallback.locked_accounts")
+        if raw_locked
+        else []
+    )
+    unknown_accounts = sorted(set(locked_accounts) - {account.value for account in AccountId})
+    if unknown_accounts:
+        raise ConfigError(
+            "reactor.yaml#video.capacity_fallback.locked_accounts names an unknown account: "
+            f"{', '.join(unknown_accounts)}"
+        )
 
     session = _mapping(document.get("session"), "reactor.yaml#session")
     max_sessions = session.get("max_sessions_per_token")
@@ -869,6 +883,7 @@ def load_reactor_config(config_dir: str | pathlib.Path | None = None) -> dict[st
             "from": fallback_from,
             "to": fallback_to,
             "phrases": phrases,
+            "locked_accounts": locked_accounts,
             "max_cost_per_minute_usd": min(
                 fallback_ceiling, MAX_FALLBACK_COST_PER_MINUTE_USD
             ),

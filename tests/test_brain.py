@@ -8,7 +8,7 @@ import pytest
 
 from engine.brain import transport as transport_module
 from engine.brain.ollama import OllamaClient, OllamaError
-from engine.brain.transport import TransportError, UrllibTransport
+from engine.brain.transport import TransportError, UrllibTransport, redact_secrets
 from engine.brain.writing import (
     ScriptWriter,
     WritingFailed,
@@ -239,6 +239,43 @@ def test_a_retry_after_the_transport_cannot_read_is_left_to_the_caller(monkeypat
 
     assert caught.value.retry_after is None
     assert caught.value.body == "{}"
+
+
+def test_a_key_in_a_url_or_a_header_is_masked_before_it_reaches_a_message() -> None:
+    text = (
+        "POST https://api.test/generate?key=AIza-secret-value failed: HTTP 401; "
+        "x-goog-api-key: AIza-secret-value; body echoed AIza-secret-value"
+    )
+
+    redacted = redact_secrets(text, "AIza-secret-value")
+
+    assert "AIza-secret-value" not in redacted
+    assert "key=***" in redacted
+    assert redacted.count("***") == 3
+
+
+def test_redaction_leaves_a_harmless_message_alone() -> None:
+    text = "Gemini TTS request failed on gemini-3.8-flash-tts: HTTP 503 UNAVAILABLE"
+
+    assert redact_secrets(text) == text
+
+
+def test_a_transport_error_never_carries_the_key_from_its_url(monkeypatch) -> None:
+    def refuse(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url, 401, "Unauthorized", {}, io.BytesIO(b'{"error": "bad key"}')
+        )
+
+    monkeypatch.setattr(transport_module.urllib.request, "urlopen", refuse)
+
+    with pytest.raises(TransportError) as caught:
+        UrllibTransport().request_json(
+            "POST", "https://api.test/models/x:generateContent?key=AIza-secret-value", {}, timeout=5
+        )
+
+    assert "AIza-secret-value" not in str(caught.value)
+    assert "key=***" in str(caught.value)
+    assert caught.value.status == 401
 
 
 def test_the_prepared_client_replays_the_script_file(tmp_path) -> None:

@@ -692,7 +692,7 @@ class ReactorProvider:
         try:
             return self._generate_once(slug, request, list(request.references), None)
         except ShotError as exc:
-            target = self._capacity_fallback_target(slug, exc)
+            target = self._capacity_fallback_target(slug, request.account, exc)
             if target is None:
                 raise
             reason = (
@@ -703,13 +703,19 @@ class ReactorProvider:
             )
             return self._generate_once(target, request, [], reason, dropped=list(request.references))
 
-    def _capacity_fallback_target(self, slug: str, exc: Exception) -> str | None:
+    def _capacity_fallback_target(self, slug: str, account: AccountId, exc: Exception) -> str | None:
         """The no-reference model a capacity refusal may step down to, or None."""
         policy = self._config.get("capacity_fallback")
         if not policy or slug != policy["from"]:
             return None
         if not _capacity_shortage(str(exc), policy["phrases"]):
             return None
+        if str(account) in {str(name) for name in policy.get("locked_accounts") or ()}:
+            raise ShotError(
+                f"{slug} answered 429 with no available capacity, and {account} keeps its "
+                "reference images: stopping instead of switching to a no-reference model, "
+                "because the character would change identity between shots"
+            )
         target = str(policy["to"])
         cost = self._config["models"][target]["cost_per_minute_usd"]
         ceiling = min(

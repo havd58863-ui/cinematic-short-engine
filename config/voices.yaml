@@ -4,7 +4,8 @@ schema_version: 1
 engines:
   gemini_tts:
     # The first live run probes which TTS model answers on the owner's key, in this order, then locks it per account.
-    # The provider walks this order on 429/quota: the lite model is the in-provider fallback.
+    # The provider walks this order on 429/500/503 (with a short backoff): the lite model is
+    # the in-provider fallback; 400/401/403 stop at the first model because no retry can fix them.
     # gemini-3.1-flash-tts-preview is retired (2027-01-30) and refused by the config loader.
     model_probe_order: [gemini-3.8-flash-tts, gemini-3.8-flash-lite-tts]
     # The 30 prebuilt voices published by Google (ai.google.dev/gemini-api/docs/speech-generation).
@@ -28,7 +29,7 @@ engines:
 account_01:
   engine: gemini_tts
   # Locked by owner decision. The lite model stays the automatic fallback when this one
-  # answers 429/quota, so a locked model never turns a rate limit into a failed run.
+  # answers 429/500/503, so a locked model never turns an outage into a failed run.
   model: gemini-3.8-flash-tts
   voice_name: Charon
   language: en

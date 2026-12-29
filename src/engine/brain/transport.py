@@ -7,10 +7,32 @@ a typed `TransportError` that callers may retry under their own bound.
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from typing import Any, Protocol
+
+MASK = "***"
+# A key in a query string is a leak the moment the URL reaches a log or an alert, so the
+# seam hides both shapes: `?key=...` and an `x-goog-api-key` header echoed back.
+_KEY_QUERY = re.compile(r"(?i)\b(key|api_key|apikey)=[^&\s\"'<>]+")
+_KEY_HEADER = re.compile(r"(?i)(x-goog-api-key)([\"']?\s*[:=]\s*[\"']?)[^\s\"',}]+")
+
+
+def redact_secrets(text: str, *secrets: str | None) -> str:
+    """Hide credential values before a message reaches a log, an alert or an exception.
+
+    The literal values a caller holds are replaced first, because an API may echo the key
+    in a body the pattern rules would not recognise; the patterns then catch a key a
+    caller put in a URL or a header that never passed through here.
+    """
+    redacted = text
+    for secret in secrets:
+        if secret and len(secret) >= 4:
+            redacted = redacted.replace(secret, MASK)
+    redacted = _KEY_QUERY.sub(rf"\1={MASK}", redacted)
+    return _KEY_HEADER.sub(rf"\1\2{MASK}", redacted)
 
 
 class TransportError(RuntimeError):
@@ -108,10 +130,10 @@ class UrllibTransport:
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise TransportError(f"{method} {url} returned non-JSON: {raw[:200]!r}") from exc
+            raise TransportError(redact_secrets(f"{method} {url} returned non-JSON: {raw[:200]!r}")) from exc
         if not isinstance(parsed, dict):
             raise TransportError(
-                f"{method} {url} returned {type(parsed).__name__}, expected an object"
+                redact_secrets(f"{method} {url} returned {type(parsed).__name__}, expected an object")
             )
         return parsed
 
@@ -141,7 +163,7 @@ class UrllibTransport:
         except urllib.error.HTTPError as exc:
             detail = _http_detail(exc)
             raise TransportError(
-                f"{method} {url} failed: HTTP {exc.code} {exc.reason}: {detail[:400]}",
+                redact_secrets(f"{method} {url} failed: HTTP {exc.code} {exc.reason}: {detail[:400]}"),
                 status=exc.code,
                 body=detail,
                 retry_after=_retry_after_seconds(
@@ -149,4 +171,4 @@ class UrllibTransport:
                 ),
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise TransportError(f"{method} {url} failed: {exc}") from exc
+            raise TransportError(redact_secrets(f"{method} {url} failed: {exc}")) from exc
