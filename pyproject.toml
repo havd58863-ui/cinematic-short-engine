@@ -40,9 +40,8 @@ ml = [
   "sentence-transformers==6.1.0",
 ]
 media = [
-  "moviepy==2.2.1",
   "opencv-python-headless==5.0.0.93",
-  "Pillow>=10,<13",
+  "Pillow>=13,<14",
   "scenedetect-headless==0.7.2",
 ]
 audio = [

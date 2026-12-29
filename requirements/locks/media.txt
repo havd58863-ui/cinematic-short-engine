@@ -78,8 +78,6 @@ cyclopts==5.2.0
     # via prefect
 dateparser==1.4.3
     # via prefect
-decorator==5.3.1
-    # via moviepy
 docker==7.2.0
     # via prefect
 docstring-parser==0.18.0
@@ -149,10 +147,6 @@ idna==3.20
     #   httpx
     #   httpx2
     #   requests
-imageio==2.38.1
-    # via moviepy
-imageio-ffmpeg==0.6.0
-    # via moviepy
 jinja2==3.1.6
     # via
     #   jinja2-humanize-extension
@@ -181,13 +175,9 @@ markupsafe==3.0.4
     #   mako
 mdurl==0.1.2
     # via markdown-it-py
-moviepy==2.2.1
-    # via cinematic-short-engine (pyproject.toml)
 numpy==2.5.4
     # via
     #   ctranslate2
-    #   imageio
-    #   moviepy
     #   onnxruntime
     #   opencv-python-headless
     #   pedalboard
@@ -221,19 +211,14 @@ pedalboard==0.9.26
     # via cinematic-short-engine (pyproject.toml)
 pendulum==3.3.0
     # via prefect
-pillow==11.3.0
-    # via
-    #   cinematic-short-engine (pyproject.toml)
-    #   imageio
-    #   moviepy
+pillow==13.0.0
+    # via cinematic-short-engine (pyproject.toml)
 platformdirs==4.13.5
     # via scenedetect-headless
 pluggy==1.7.0
     # via prefect
 prefect==3.8.8
     # via cinematic-short-engine (pyproject.toml)
-proglog==0.1.12
-    # via moviepy
 prometheus-client==0.26.0
     # via
     #   prefect
@@ -277,7 +262,6 @@ python-dateutil==2.9.0.post0
 python-dotenv==1.2.4
     # via
     #   cinematic-short-engine (pyproject.toml)
-    #   moviepy
     #   pydantic-settings
 python-json-logger==4.2.0
     # via pydocket
@@ -368,7 +352,6 @@ tqdm==4.70.1
     # via
     #   faster-whisper
     #   huggingface-hub
-    #   proglog
     #   scenedetect-headless
 truststore==0.10.5
     # via
