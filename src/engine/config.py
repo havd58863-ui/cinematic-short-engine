@@ -178,6 +178,123 @@ def load_cross_account_terms(
     return terms
 
 
+STYLE_GUIDE_DIR = "style_guide"
+STYLE_SECTIONS = ("lighting", "palette", "camera", "lenses", "rhythm", "sound_world")
+
+
+def style_guide_path(
+    account_id: str, config_dir: str | pathlib.Path | None = None
+) -> pathlib.Path:
+    """The one place a visual style guide may live: config/style_guide/<account>/style.yaml."""
+    return find_config_dir(config_dir) / STYLE_GUIDE_DIR / account_id / "style.yaml"
+
+
+def load_style_guide(
+    account_id: str, config_dir: str | pathlib.Path | None = None
+) -> dict[str, Any] | None:
+    """Load the art-direction guide that belongs to `account_id`, or None when it has none.
+
+    A guide declares `account:` and the loader refuses it for any other id, so one
+    account's look can never be read, or silently applied, for the other. Account 02
+    has no guide, so its prompts stay exactly as they were.
+    """
+    path = style_guide_path(account_id, config_dir)
+    if not path.is_file():
+        return None
+    document = load_yaml(path)
+    version = _check_schema_version(path, document)
+
+    declared = document.get("account")
+    if declared != account_id:
+        raise ConfigError(
+            f"{path} declares account={declared!r} but lives under {account_id}/; "
+            "a style guide belongs to exactly one account"
+        )
+    source = _text(document.get("source_document"), f"{path.name}#source_document")
+    if not (path.parent / source).is_file():
+        raise ConfigError(f"{path.name}#source_document {source!r} is missing beside the guide")
+
+    prompt = _mapping(document.get("prompt"), f"{path.name}#prompt")
+    sections = {name: _mapping(document.get(name), f"{path.name}#{name}") for name in STYLE_SECTIONS}
+    camera = sections["camera"]
+    palette = sections["palette"]
+    rhythm = sections["rhythm"]
+
+    changes = rhythm.get("visual_change_seconds")
+    if not isinstance(changes, list) or len(changes) != 2:
+        raise ConfigError(f"{path.name}#rhythm.visual_change_seconds must be [min, max]")
+    low, high = (_number(value, f"{path.name}#rhythm.visual_change_seconds") for value in changes)
+    if not 0 < low <= high:
+        raise ConfigError(f"{path.name}#rhythm.visual_change_seconds must be positive and ordered")
+
+    return {
+        "schema_version": version,
+        "account": account_id,
+        "path": str(path),
+        "id": _text(document.get("id"), f"{path.name}#id"),
+        "name": _text(document.get("name"), f"{path.name}#name"),
+        "tagline": _text(document.get("tagline"), f"{path.name}#tagline"),
+        "source_document": source,
+        "emotional_goal": _text(document.get("emotional_goal"), f"{path.name}#emotional_goal"),
+        "visual_principles": _string_list(
+            document.get("visual_principles"), f"{path.name}#visual_principles"
+        ),
+        "signature_light_thread": _text(
+            document.get("signature_light_thread"), f"{path.name}#signature_light_thread"
+        ),
+        "lighting": {
+            key: _text(value, f"{path.name}#lighting.{key}")
+            for key, value in sections["lighting"].items()
+        },
+        "palette": {
+            "base": _string_list(palette.get("base"), f"{path.name}#palette.base"),
+            "accents": _string_list(palette.get("accents"), f"{path.name}#palette.accents"),
+            "saturation": _text(palette.get("saturation"), f"{path.name}#palette.saturation"),
+            "grade": _text(palette.get("grade"), f"{path.name}#palette.grade"),
+        },
+        "camera": {
+            "angles": _string_list(camera.get("angles"), f"{path.name}#camera.angles"),
+            "allowed_moves": _string_list(
+                camera.get("allowed_moves"), f"{path.name}#camera.allowed_moves"
+            ),
+            "forbidden_moves": _string_list(
+                camera.get("forbidden_moves"), f"{path.name}#camera.forbidden_moves"
+            ),
+            "framing": _text(camera.get("framing"), f"{path.name}#camera.framing"),
+            "movement_rule": _text(camera.get("movement_rule"), f"{path.name}#camera.movement_rule"),
+        },
+        "lenses": {
+            key: _text(value, f"{path.name}#lenses.{key}")
+            for key, value in sections["lenses"].items()
+        },
+        "textures": _string_list(document.get("textures"), f"{path.name}#textures"),
+        "rhythm": {
+            "beats": _string_list(rhythm.get("beats"), f"{path.name}#rhythm.beats"),
+            "visual_change_seconds": [low, high],
+            "shot_block_seconds": [
+                _number(value, f"{path.name}#rhythm.shot_block_seconds")
+                for value in rhythm.get("shot_block_seconds") or []
+            ]
+            or None,
+            "cut_policy": _text(rhythm.get("cut_policy"), f"{path.name}#rhythm.cut_policy"),
+            "slow_motion": _text(rhythm.get("slow_motion"), f"{path.name}#rhythm.slow_motion"),
+        },
+        "sound_world": {
+            key: _text(value, f"{path.name}#sound_world.{key}")
+            for key, value in sections["sound_world"].items()
+        },
+        "forbidden": _string_list(document.get("forbidden"), f"{path.name}#forbidden"),
+        "isolation_markers": [
+            marker.lower()
+            for marker in _string_list(
+                document.get("isolation_markers"), f"{path.name}#isolation_markers"
+            )
+        ],
+        "prompt_prefix": _text(prompt.get("prefix"), f"{path.name}#prompt.prefix"),
+        "negative_prompt": _text(prompt.get("negative"), f"{path.name}#prompt.negative"),
+    }
+
+
 def load_models_config(config_dir: str | pathlib.Path | None = None) -> dict[str, Any]:
     """Load the LLM policy: smoke model, candidate roles and digest-pinned selections."""
     root = find_config_dir(config_dir)
@@ -494,6 +611,8 @@ def validate_configuration(config_dir: str | pathlib.Path | None = None) -> dict
     models = load_models_config(root)
     reactor = load_reactor_config(root)
     references = load_references_config(root)
+    audio_assets = load_audio_assets_config(root)
+    style_guides = {account_id: load_style_guide(account_id, root) for account_id in ACCOUNT_FILES}
     technical = quality["technical"]
 
     return {
@@ -505,7 +624,13 @@ def validate_configuration(config_dir: str | pathlib.Path | None = None) -> dict
             "quality_gates": quality["schema_version"],
             "reactor": reactor["schema_version"],
             "references": references["schema_version"],
+            "audio_assets": audio_assets["schema_version"],
         },
+        "style_guides": {
+            account_id: (guide["id"] if guide else None)
+            for account_id, guide in style_guides.items()
+        },
+        "audio_licenses": audio_assets["licenses"]["allow"],
         "references": {"default_model": references["cloudflare"]["default_model"]},
         "reactor": {
             "default_model": reactor["default_model"],
@@ -529,6 +654,9 @@ def validate_configuration(config_dir: str | pathlib.Path | None = None) -> dict
 
 
 REFERENCE_MODES = ("none", "image_b64")
+# An automatic capacity fallback may never move a run to a pricier model, whatever the
+# YAML asks for: the owner approved $0.102/min for these shots.
+MAX_FALLBACK_COST_PER_MINUTE_USD = 0.102
 
 
 def load_reactor_config(config_dir: str | pathlib.Path | None = None) -> dict[str, Any]:
@@ -603,6 +731,47 @@ def load_reactor_config(config_dir: str | pathlib.Path | None = None) -> dict[st
             f"reactor.yaml#video.reference_model {reference_model!r} cannot accept reference images"
         )
 
+    fallback = _mapping(
+        video.get("capacity_fallback"), "reactor.yaml#video.capacity_fallback"
+    )
+    fallback_from = _text(fallback.get("from"), "reactor.yaml#video.capacity_fallback.from")
+    fallback_to = _text(fallback.get("to"), "reactor.yaml#video.capacity_fallback.to")
+    for label, slug in (("from", fallback_from), ("to", fallback_to)):
+        if slug not in models:
+            raise ConfigError(
+                f"reactor.yaml#video.capacity_fallback.{label} {slug!r} is not in video.economy"
+            )
+    if fallback_from == fallback_to:
+        raise ConfigError("reactor.yaml#video.capacity_fallback must name two different models")
+    if models[fallback_to]["references"] != "none":
+        raise ConfigError(
+            "reactor.yaml#video.capacity_fallback.to must be a no-reference model: a capacity "
+            "switch cannot carry the reference images the failed model was holding"
+        )
+    fallback_ceiling = _number(
+        fallback.get("max_cost_per_minute_usd"),
+        "reactor.yaml#video.capacity_fallback.max_cost_per_minute_usd",
+    )
+    fallback_cost = models[fallback_to]["cost_per_minute_usd"]
+    if fallback_cost > fallback_ceiling or fallback_cost > MAX_FALLBACK_COST_PER_MINUTE_USD:
+        raise ConfigError(
+            f"reactor.yaml#video.capacity_fallback.to {fallback_to!r} costs "
+            f"${fallback_cost}/min; an automatic capacity fallback may never cost more than "
+            f"${min(fallback_ceiling, MAX_FALLBACK_COST_PER_MINUTE_USD)}/min"
+        )
+    if fallback_cost > models[fallback_from]["cost_per_minute_usd"]:
+        raise ConfigError(
+            "reactor.yaml#video.capacity_fallback.to must not cost more than the model it replaces"
+        )
+    phrases = _string_list(
+        fallback.get("phrases"), "reactor.yaml#video.capacity_fallback.phrases"
+    )
+    if not any("capacity" in phrase.lower() for phrase in phrases):
+        raise ConfigError(
+            "reactor.yaml#video.capacity_fallback.phrases must name a capacity shortage; a loose "
+            "phrase could turn a quota or payment answer into a silent model switch"
+        )
+
     session = _mapping(document.get("session"), "reactor.yaml#session")
     max_sessions = session.get("max_sessions_per_token")
     if isinstance(max_sessions, bool) or not isinstance(max_sessions, int) or max_sessions != 1:
@@ -650,6 +819,14 @@ def load_reactor_config(config_dir: str | pathlib.Path | None = None) -> dict[st
         "models": models,
         "default_model": default_model,
         "reference_model": reference_model,
+        "capacity_fallback": {
+            "from": fallback_from,
+            "to": fallback_to,
+            "phrases": phrases,
+            "max_cost_per_minute_usd": min(
+                fallback_ceiling, MAX_FALLBACK_COST_PER_MINUTE_USD
+            ),
+        },
         "session": {
             "max_sessions_per_token": max_sessions,
             "max_session_seconds": max_session_seconds,
@@ -735,4 +912,166 @@ def load_references_config(config_dir: str | pathlib.Path | None = None) -> dict
             "models": models,
             "timeout_seconds": timeout,
         },
+    }
+
+
+LICENSE_CODES = (
+    "cc0",
+    "pdm",
+    "by",
+    "by-sa",
+    "by-nd",
+    "by-nc",
+    "by-nc-sa",
+    "by-nc-nd",
+    "sampling+",
+)
+AUDIO_PROVIDERS = ("openverse", "jamendo", "freesound")
+# The owner's music bed band: loud enough to be felt, never loud enough to mask a word.
+BED_GAIN_RANGE = (-22.0, -18.0)
+DUCKING_MODES = ("sidechain", "static")
+
+
+def _license_list(value: Any, label: str) -> list[str]:
+    codes = _string_list(value, label)
+    unknown = [code for code in codes if code not in LICENSE_CODES]
+    if unknown:
+        raise ConfigError(f"{label} lists unknown licence codes: {', '.join(unknown)}")
+    return codes
+
+
+def load_audio_assets_config(config_dir: str | pathlib.Path | None = None) -> dict[str, Any]:
+    """Load the licensed-audio policy: allowed licences, providers and mix levels.
+
+    Keys are read from the environment at call time, never stored here. The licence
+    list is the gate: a commercial licence family listed as forbidden can never be
+    allowed by the same file.
+    """
+    root = find_config_dir(config_dir)
+    path = root / "audio_assets.yaml"
+    document = load_yaml(path)
+    version = _check_schema_version(path, document)
+
+    licences = _mapping(document.get("licenses"), "audio_assets.yaml#licenses")
+    allowed = _license_list(licences.get("allow"), "audio_assets.yaml#licenses.allow")
+    forbidden = _license_list(licences.get("forbid"), "audio_assets.yaml#licenses.forbid")
+    overlap = sorted(set(allowed) & set(forbidden))
+    if overlap:
+        raise ConfigError(
+            "audio_assets.yaml#licenses allows and forbids the same licence: "
+            + ", ".join(overlap)
+        )
+    non_commercial = [code for code in allowed if "nc" in code.split("-")]
+    if non_commercial:
+        raise ConfigError(
+            "audio_assets.yaml#licenses.allow must stay commercially usable; "
+            f"remove {', '.join(non_commercial)}"
+        )
+
+    providers: dict[str, dict[str, Any]] = {}
+    for name in AUDIO_PROVIDERS:
+        block = _mapping(document.get(name), f"audio_assets.yaml#{name}")
+        entry: dict[str, Any] = {
+            "base_url": _text(block.get("base_url"), f"audio_assets.yaml#{name}.base_url").rstrip(
+                "/"
+            )
+        }
+        for key in ("timeout_seconds", "page_size"):
+            if block.get(key) is not None:
+                entry[key] = _number(block[key], f"audio_assets.yaml#{name}.{key}")
+        for key in ("client_id_env", "token_env"):
+            if block.get(key) is not None:
+                entry[key] = _text(block[key], f"audio_assets.yaml#{name}.{key}")
+        providers[name] = entry
+
+    music = _mapping(document.get("music"), "audio_assets.yaml#music")
+    music_providers = _string_list(music.get("providers"), "audio_assets.yaml#music.providers")
+    unknown_providers = [name for name in music_providers if name not in AUDIO_PROVIDERS]
+    if unknown_providers:
+        raise ConfigError(
+            "audio_assets.yaml#music.providers lists unknown providers: "
+            + ", ".join(unknown_providers)
+        )
+    ducking = music.get("ducking")
+    if ducking not in DUCKING_MODES:
+        raise ConfigError(
+            f"audio_assets.yaml#music.ducking must be one of {', '.join(DUCKING_MODES)}"
+        )
+    bed_gain = _number(music.get("bed_gain_db"), "audio_assets.yaml#music.bed_gain_db")
+    if not BED_GAIN_RANGE[0] <= bed_gain <= BED_GAIN_RANGE[1]:
+        raise ConfigError(
+            "audio_assets.yaml#music.bed_gain_db must sit between "
+            f"{BED_GAIN_RANGE[0]} and {BED_GAIN_RANGE[1]} dB: the owner fixed that band so the "
+            "bed stays under the narrator"
+        )
+    fades = {
+        key: _number(music.get(key), f"audio_assets.yaml#music.{key}")
+        for key in ("fade_in_seconds", "fade_out_seconds")
+    }
+    for key, value in fades.items():
+        if not 0 <= value <= 5:
+            raise ConfigError(f"audio_assets.yaml#music.{key} must be within 0..5 s")
+    music_min = _number(music.get("min_seconds"), "audio_assets.yaml#music.min_seconds")
+    if music_min < 5:
+        raise ConfigError("audio_assets.yaml#music.min_seconds must be at least 5 s")
+    music_accounts = _mapping(music.get("accounts"), "audio_assets.yaml#music.accounts")
+    queries: dict[str, str] = {}
+    for account_id, block in music_accounts.items():
+        if account_id not in ACCOUNT_FILES:
+            raise ConfigError(f"audio_assets.yaml#music.accounts.{account_id} is not an account")
+        entry = _mapping(block, f"audio_assets.yaml#music.accounts.{account_id}")
+        queries[account_id] = _text(
+            entry.get("query"), f"audio_assets.yaml#music.accounts.{account_id}.query"
+        )
+
+    sfx = _mapping(document.get("sfx"), "audio_assets.yaml#sfx")
+    sfx_providers = _string_list(sfx.get("providers"), "audio_assets.yaml#sfx.providers")
+    unknown_sfx_providers = [name for name in sfx_providers if name not in AUDIO_PROVIDERS]
+    if unknown_sfx_providers:
+        raise ConfigError(
+            "audio_assets.yaml#sfx.providers lists unknown providers: "
+            + ", ".join(unknown_sfx_providers)
+        )
+    gains = _mapping(sfx.get("gain_db"), "audio_assets.yaml#sfx.gain_db")
+    sfx_gains = {
+        name: _number(value, f"audio_assets.yaml#sfx.gain_db.{name}")
+        for name, value in gains.items()
+    }
+    for name, value in sfx_gains.items():
+        if value > 0:
+            raise ConfigError(
+                f"audio_assets.yaml#sfx.gain_db.{name} must attenuate: a recorded cue never "
+                "plays louder than the voice"
+            )
+    sfx_accounts = _mapping(sfx.get("accounts"), "audio_assets.yaml#sfx.accounts")
+    cues: dict[str, dict[str, str]] = {}
+    for account_id, block in sfx_accounts.items():
+        if account_id not in ACCOUNT_FILES:
+            raise ConfigError(f"audio_assets.yaml#sfx.accounts.{account_id} is not an account")
+        entry = _mapping(block, f"audio_assets.yaml#sfx.accounts.{account_id}")
+        allowed_cues: dict[str, str] = {}
+        for name, query in entry.items():
+            if name not in sfx_gains:
+                raise ConfigError(
+                    f"audio_assets.yaml#sfx.accounts.{account_id}.{name} has no gain_db entry"
+                )
+            allowed_cues[name] = _text(
+                query, f"audio_assets.yaml#sfx.accounts.{account_id}.{name}"
+            )
+        cues[account_id] = allowed_cues
+
+    return {
+        "schema_version": version,
+        "licenses": {"allow": allowed, "forbid": forbidden},
+        "providers": providers,
+        "music": {
+            "providers": music_providers,
+            "min_seconds": music_min,
+            "bed_gain_db": bed_gain,
+            "fade_in_seconds": fades["fade_in_seconds"],
+            "fade_out_seconds": fades["fade_out_seconds"],
+            "ducking": ducking,
+            "queries": queries,
+        },
+        "sfx": {"providers": sfx_providers, "gain_db": sfx_gains, "cues": cues},
     }

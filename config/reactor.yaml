@@ -19,6 +19,16 @@ video:
   # Cheapest hosted video models first; the default must be one of the cheapest.
   # cost_per_minute_usd is the budget figure the run guard enforces (owner
   # figure, re-check on the model catalog page before a paid run).
+  # `capacity_fallback` is not a price ladder: it exists because a 429 that says the
+  # servers have no free GPU is a capacity answer, not a money or credential answer.
+  # Every model below already sits at $0.102/min, so the switch cannot raise the cost.
+  capacity_fallback:
+    from: reactor/helios
+    to: reactor/longlive-v2
+    # The refusal must carry one of these phrases; a plain 429 retries first, and a
+    # 402/401/403/quota answer never reaches this policy.
+    phrases: ["no available capacity", "no capacity available"]
+    max_cost_per_minute_usd: 0.102
   economy:
     reactor/longlive-v2:
       cost_per_minute_usd: 0.102

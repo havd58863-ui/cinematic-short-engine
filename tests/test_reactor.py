@@ -603,3 +603,126 @@ def test_a_credential_refusal_stops_without_a_retry(stub_transport, tmp_path: pa
     assert "401" in message and "credentials" in message and "key revoked" in message
     assert len(stub.calls) == 1
     assert sleeps == []
+
+
+CAPACITY_BODY = '{"error": {"message": "no available capacity on this model"}}'
+
+
+def _capacity_failure() -> TransportError:
+    return TransportError(
+        f"POST {API}/sessions failed: HTTP 429: {CAPACITY_BODY}",
+        status=429,
+        body=CAPACITY_BODY,
+        retry_after=0,
+    )
+
+
+def test_a_capacity_refusal_steps_down_to_the_no_reference_model(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    reference = tmp_path / "character.png"
+    reference.write_bytes(b"fake png")
+    stub = stub_transport(
+        [
+            {"jwt": "jwt-1"},
+            _capacity_failure(),
+            _capacity_failure(),
+            _capacity_failure(),
+            {"jwt": "jwt-2"},
+            {"session_id": "sess-2"},
+            {},
+        ]
+    )
+    provider = _provider(stub, sleep=lambda _seconds: None)
+
+    result = provider.generate(_request(tmp_path, references=[reference]))
+
+    assert result.model == "reactor/longlive-v2"
+    assert result.fallback_reason is not None
+    assert "no available capacity" in result.fallback_reason
+    assert "reactor/longlive-v2" in result.fallback_reason
+    assert result.skipped_references == [str(reference)]
+    assert result.references == []
+    assert result.estimated_usd == pytest.approx(0.0034)
+    assert result.check.ok, result.check.issues
+    assert provider._capture.calls[-1]["model"] == "reactor/longlive-v2"
+    assert provider._capture.calls[-1]["references"] == []
+    # Three capacity attempts on helios, then one session on the fallback model.
+    assert [call["url"] for call in stub.calls].count(f"{API}/sessions") == 4
+
+
+def test_payment_required_stops_without_any_model_switch(stub_transport, tmp_path: pathlib.Path) -> None:
+    stub = stub_transport(
+        [
+            {"jwt": "jwt-1"},
+            TransportError(
+                f"POST {API}/sessions failed: HTTP 402: payment required",
+                status=402,
+                body='{"error": "payment required"}',
+            ),
+        ]
+    )
+    provider = _provider(stub, sleep=lambda _seconds: None)
+
+    with pytest.raises(ShotError, match="402"):
+        provider.generate(_request(tmp_path, references=[tmp_path / "character.png"]))
+
+    assert [call["url"] for call in stub.calls].count(f"{API}/sessions") == 1
+
+
+def test_an_exhausted_quota_never_switches_models(stub_transport, tmp_path: pathlib.Path) -> None:
+    body = '{"error": "quota exceeded for this account"}'
+    stub = stub_transport(
+        [
+            {"jwt": "jwt-1"},
+            TransportError(
+                f"POST {API}/sessions failed: HTTP 429: {body}",
+                status=429,
+                body=body,
+                retry_after=0,
+            ),
+            TransportError(
+                f"POST {API}/sessions failed: HTTP 429: {body}",
+                status=429,
+                body=body,
+                retry_after=0,
+            ),
+            TransportError(
+                f"POST {API}/sessions failed: HTTP 429: {body}",
+                status=429,
+                body=body,
+                retry_after=0,
+            ),
+        ]
+    )
+    provider = _provider(stub, sleep=lambda _seconds: None)
+
+    with pytest.raises(ShotError, match="429"):
+        provider.generate(_request(tmp_path, references=[tmp_path / "character.png"]))
+
+    assert [call["url"] for call in stub.calls].count(f"{API}/sessions") == 3
+
+
+def test_the_fallback_never_costs_more_than_the_approved_rate(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    stub = stub_transport([{"jwt": "jwt-1"}, _capacity_failure(), _capacity_failure(), _capacity_failure()])
+    provider = _provider(stub, sleep=lambda _seconds: None)
+    provider._config["models"]["reactor/longlive-v2"]["cost_per_minute_usd"] = 0.4
+
+    with pytest.raises(ShotError, match="pricier model"):
+        provider.generate(_request(tmp_path, references=[tmp_path / "character.png"]))
+
+    assert [call["url"] for call in stub.calls].count(f"{API}/sessions") == 3
+
+
+def test_every_model_in_the_policy_costs_the_same_approved_rate(stub_transport) -> None:
+    config = _provider(stub_transport([])).config
+
+    assert config["capacity_fallback"] == {
+        "from": "reactor/helios",
+        "to": "reactor/longlive-v2",
+        "phrases": ["no available capacity", "no capacity available"],
+        "max_cost_per_minute_usd": 0.102,
+    }
+    assert {entry["cost_per_minute_usd"] for entry in config["models"].values()} == {0.102}

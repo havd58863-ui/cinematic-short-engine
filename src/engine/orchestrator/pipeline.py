@@ -32,8 +32,10 @@ from engine.approvals import (
     load_approvals,
     record_approval,
 )
-from engine.audio.mastering import master_audio
+from engine.audio.mastering import TAIL_PAD_SECONDS, master_audio
+from engine.audio.music import MUSIC_RECORD, select_music
 from engine.audio.providers import SynthesisResult, VoiceError, VoiceRequest, VoiceSynthesizer
+from engine.audio.sfx import SFX_RECORD, plan_sfx
 from engine.brain.gemini import API_KEY_ENVS, GeminiClient, GeminiWriterError
 from engine.brain.ollama import OllamaClient, OllamaError
 from engine.brain.stub import PreparedScriptClient, StubScriptClient
@@ -53,9 +55,10 @@ from engine.contracts import (
     StrictModel,
     SubtitleCue,
 )
-from engine.edit.render import MediaError, render_edl
+from engine.edit.render import MediaError, media_seconds, render_edl
 from engine.lock import RunLockedError, run_lock
 from engine.orchestrator.timing import (
+    beats_without_shots,
     estimate_seconds,
     fit_to_publish_range,
     publish_cut,
@@ -93,6 +96,7 @@ from engine.visuals.shots import (
     ShotRequest,
     StubShotProvider,
 )
+from engine.visuals.style import StyleIsolationError
 from engine.visuals.upscale import (
     UpscaleError,
     Upscaler,
@@ -284,11 +288,20 @@ def _write_direction(ctx: PipelineContext, total: float) -> tuple[list[str], int
     """Write storyboard, EDL and cues for a timeline of `total` seconds."""
     account = ctx.request.account
     script = _read_json(ctx.output / SCRIPT_NAME)
+    spoken_fields = load_script_constraints(account).spoken_fields
     if ctx.request.duration_seconds is None:
-        fields = load_script_constraints(account).spoken_fields
-        plan, captions = publish_cut(script, fields, total)
+        fields = spoken_fields
+        plan, captions = publish_cut(script, fields, total, account=account)
     else:
-        plan, captions = test_clip(script, _beat_fields(account), total)
+        fields = _beat_fields(account)
+        plan, captions = test_clip(script, fields, total, account=account)
+    uncovered = beats_without_shots(script, fields, plan)
+    if uncovered:
+        raise PipelineError(
+            "direction left spoken beats without a shot of their own ("
+            + ", ".join(uncovered)
+            + "); every paragraph needs one independent shot, references or not"
+        )
 
     shots, elements = [], []
     for index, shot in enumerate(plan):
@@ -428,7 +441,7 @@ def _stage_generation(ctx: PipelineContext) -> StageOutcome:
             if upscale is not None:
                 update["upscale"] = upscale
             result = result.model_copy(update=update)
-        except (ShotError, MediaError, UpscaleError) as exc:
+        except (ShotError, MediaError, UpscaleError, StyleIsolationError) as exc:
             return _failed(stage, f"shot {shot.name} failed: {exc}")
         results.append(result)
 
@@ -446,6 +459,14 @@ def _stage_generation(ctx: PipelineContext) -> StageOutcome:
         artifacts.insert(1, REFERENCES_NAME)
     spent = sum(result.estimated_usd or 0.0 for result in results)
     warnings = sum(len(result.warnings) for result in results)
+    models: dict[str, int] = {}
+    for result in results:
+        models[result.model or "unknown"] = models.get(result.model or "unknown", 0) + 1
+    fallbacks = [
+        f"{result.shot_id}: {result.fallback_reason}"
+        for result in results
+        if result.fallback_reason
+    ]
     return StageOutcome(
         result=StageResult(
             stage=stage,
@@ -459,6 +480,11 @@ def _stage_generation(ctx: PipelineContext) -> StageOutcome:
                 "spent_usd": round(spent, 4),
                 "skipped_references": sum(len(result.skipped_references) for result in results),
                 "reference_warnings": warnings,
+                # The model each shot really ran on, and any capacity switch, travel with
+                # the manifest exactly as they do in shots.json.
+                "models": json.dumps(models, sort_keys=True),
+                "model_fallbacks": len(fallbacks),
+                "fallback_reasons": json.dumps(fallbacks),
             },
         ),
         artifacts=artifacts,
@@ -475,6 +501,20 @@ def _stage_edit(ctx: PipelineContext) -> StageOutcome:
             "editing across accounts is refused",
         )
     cues = _read_cues(ctx.output / CUES_NAME)
+    boundaries = [
+        element.start_seconds
+        for element in edl.elements[1:]
+        if element.start_seconds is not None
+    ]
+    music = select_music(
+        ctx.request.account.value, output_dir=ctx.output, offline=ctx.request.offline
+    )
+    sfx_plan = plan_sfx(
+        ctx.request.account.value,
+        output_dir=ctx.output,
+        requested=[("impact", 0.35), *(("whoosh", boundary) for boundary in boundaries)],
+        offline=ctx.request.offline,
+    )
     try:
         render = render_edl(
             edl,
@@ -482,10 +522,16 @@ def _stage_edit(ctx: PipelineContext) -> StageOutcome:
             ctx.output / MASTERED_NAME,
             ctx.output / VIDEO_NAME,
             preset=ctx.request.preset,
+            music_path=music.asset.path if music.asset is not None else None,
+            music_gain_db=music.gain_db,
+            music_fade_in=music.fade_in_seconds,
+            music_fade_out=music.fade_out_seconds,
+            music_ducking=music.ducking,
+            sfx=[(cue.path, cue.at_seconds, cue.gain_db) for cue in sfx_plan.cues],
         )
     except MediaError as exc:
         return _failed(stage, f"edit failed: {exc}")
-    artifacts = [VIDEO_NAME, pathlib.Path(render.subtitle_path).name]
+    artifacts = [VIDEO_NAME, pathlib.Path(render.subtitle_path).name, MUSIC_RECORD, SFX_RECORD]
     return StageOutcome(
         result=StageResult(
             stage=stage,
@@ -493,18 +539,34 @@ def _stage_edit(ctx: PipelineContext) -> StageOutcome:
             artifacts=artifacts,
             metrics={
                 "duration_seconds": render.duration_seconds,
+                "audio_seconds": render.audio_seconds,
                 "elements": render.elements,
                 "cues": render.cues,
+                "transitions": render.transitions,
+                "music": music.status,
+                "music_license": music.asset.license if music.asset is not None else "",
+                "music_reason": music.reason or "",
+                "sfx": render.sfx,
+                "sfx_skipped": len(sfx_plan.skipped),
+                "sfx_skipped_reasons": json.dumps(sfx_plan.skipped[:4]),
             },
         ),
         artifacts=artifacts,
     )
 
 
+def _mastered_seconds(ctx: PipelineContext) -> float:
+    """The narration's real length, tail included; the master is never shorter than it."""
+    path = ctx.output / MASTERED_NAME
+    return round(media_seconds(path), 3) if path.is_file() else _timeline_seconds(ctx)
+
+
 def _stage_quality(ctx: PipelineContext) -> StageOutcome:
     stage = StageName.QUALITY
     report = run_quality_gates(
-        ctx.output / VIDEO_NAME, expected_duration=_timeline_seconds(ctx)
+        ctx.output / VIDEO_NAME,
+        expected_duration=max(_timeline_seconds(ctx), _mastered_seconds(ctx)),
+        intentional_tail_seconds=TAIL_PAD_SECONDS,
     )
     _write_json(ctx.output / QUALITY_NAME, report.model_dump(mode="json"))
     metrics: dict[str, float | int | str | bool] = {"checks": len(report.checks)}
@@ -607,7 +669,11 @@ def _stage_delivery(ctx: PipelineContext) -> StageOutcome:
             "video": VIDEO_NAME,
             "approved_by": approved[-1].approver,
             "approved_at": approved[-1].decided_at.isoformat(),
-            "duration_seconds": _timeline_seconds(ctx),
+            "duration_seconds": (
+                round(media_seconds(ctx.output / VIDEO_NAME), 3)
+                if (ctx.output / VIDEO_NAME).is_file()
+                else _timeline_seconds(ctx)
+            ),
         },
     )
     return StageOutcome(

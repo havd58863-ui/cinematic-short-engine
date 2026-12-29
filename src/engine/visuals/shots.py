@@ -41,6 +41,7 @@ from engine.config import load_reactor_config
 from engine.contracts import AccountId, StrictModel
 from engine.edit.render import require_binary, run_media_command
 from engine.visuals.checks import ShotCheck, check_shot
+from engine.visuals.style import apply_style, assert_style_isolated
 from engine.visuals.upscale import UpscaleResult
 
 REACTOR_API_KEY_ENV = "REACTOR_API_KEY"
@@ -78,6 +79,8 @@ class ShotResult(StrictModel):
     estimated_usd: float | None = Field(default=None, ge=0)
     references: list[str] = Field(default_factory=list)
     skipped_references: list[str] = Field(default_factory=list)
+    # Why a shot is not on the model that was asked for, e.g. a capacity switch.
+    fallback_reason: str | None = None
     warnings: list[str] = Field(default_factory=list)
     upscale: UpscaleResult | None = None
 
@@ -193,6 +196,29 @@ def _check_shot_file(path: pathlib.Path, provider: str) -> ShotCheck:
     if path.stat().st_size < MIN_SHOT_BYTES:
         raise ShotError(f"{provider} produced {path.stat().st_size} bytes, too small to be a shot")
     return check_shot(path, min_width=1, min_height=1)
+
+
+def _styled_prompt(request: ShotRequest) -> str:
+    """The prompt a model receives: the account's art direction, never the other account's."""
+    styled = apply_style(request.prompt, request.account)
+    assert_style_isolated(styled, request.account)
+    return styled
+
+
+def _capacity_shortage(message: str, phrases: Sequence[str]) -> bool:
+    """A 429 that says the servers have no free GPU — and nothing else.
+
+    Payment (402), credentials (401/403) and quota answers are not capacity: a switch
+    would hide a problem the owner has to fix, so only a capacity phrase qualifies.
+    """
+    lowered = message.lower()
+    if not any(phrase in lowered for phrase in phrases):
+        return False
+    if re.search(r"\b(402|401|403)\b", lowered):
+        return False
+    if any(marker in lowered for marker in ("quota", "insufficient_quota", "credit", "payment")):
+        return False
+    return re.search(r"\b429\b", lowered) is not None
 
 
 def _frame_geometry(frame: Any) -> tuple[int, int, int]:
@@ -498,14 +524,17 @@ class ReactorProvider:
             )
         return estimate
 
-    def _billed_references(self, slug: str, request: ShotRequest) -> tuple[list, list, list]:
+    def _billed_references(
+        self, slug: str, references: Sequence[pathlib.Path], shot_id: str
+    ) -> tuple[list[pathlib.Path], list[pathlib.Path], list[str]]:
         """`set_image` carries one image; anything past the model limit is recorded, not dropped."""
         limit = int(self._config["models"][slug]["max_references"])
-        sent = list(request.references[:limit])
-        skipped = list(request.references[limit:])
+        offered = list(references)
+        sent = offered[:limit]
+        skipped = offered[limit:]
         warnings = [
             f"{slug} accepts {limit} reference image(s) per session; "
-            f"skipped {path.name} for {request.shot_id} (the single set_image slot is taken)"
+            f"skipped {path.name} for {shot_id} (the single set_image slot is taken)"
             for path in skipped
         ]
         return sent, skipped, warnings
@@ -604,11 +633,62 @@ class ReactorProvider:
                 raise
 
     def generate(self, request: ShotRequest) -> ShotResult:
+        """Shoot one request, stepping down to the no-reference model only on lost capacity."""
         slug = self._known_model(self.model_for(request))
+        try:
+            return self._generate_once(slug, request, list(request.references), None)
+        except ShotError as exc:
+            target = self._capacity_fallback_target(slug, exc)
+            if target is None:
+                raise
+            reason = (
+                f"{slug} answered 429 with no available capacity after "
+                f"{SESSION_ATTEMPTS} session attempts; switched to {target} "
+                f"(${self._config['models'][target]['cost_per_minute_usd']}/min, "
+                f"no reference images) so the shot is not lost"
+            )
+            return self._generate_once(target, request, [], reason, dropped=list(request.references))
+
+    def _capacity_fallback_target(self, slug: str, exc: Exception) -> str | None:
+        """The no-reference model a capacity refusal may step down to, or None."""
+        policy = self._config.get("capacity_fallback")
+        if not policy or slug != policy["from"]:
+            return None
+        if not _capacity_shortage(str(exc), policy["phrases"]):
+            return None
+        target = str(policy["to"])
+        cost = self._config["models"][target]["cost_per_minute_usd"]
+        ceiling = min(
+            float(policy["max_cost_per_minute_usd"]),
+            self._config["models"][slug]["cost_per_minute_usd"],
+        )
+        if cost > ceiling:
+            raise ShotError(
+                f"{target} costs ${cost}/min, above the ${ceiling}/min a capacity fallback may "
+                "never cross; stopping instead of switching to a pricier model"
+            )
+        return target
+
+    def _generate_once(
+        self,
+        slug: str,
+        request: ShotRequest,
+        references: Sequence[pathlib.Path],
+        fallback_reason: str | None,
+        *,
+        dropped: Sequence[pathlib.Path] = (),
+    ) -> ShotResult:
         estimate = self._guard_budget(slug, request.duration_seconds)
         model_config = self._config["models"][slug]
         self.api_key()
-        references, skipped, warnings = self._billed_references(slug, request)
+        sent, skipped, warnings = self._billed_references(slug, references, request.shot_id)
+        skipped = [*skipped, *dropped]
+        warnings += [
+            f"{slug} took over the shot without reference images; skipped {path.name} for "
+            f"{request.shot_id} (a capacity switch cannot carry a scene reference)"
+            for path in dropped
+        ]
+        prompt = _styled_prompt(request)
         # Any capture runner may write the file itself, so the directory exists first.
         request.output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -623,10 +703,10 @@ class ReactorProvider:
                 session_id=session_id,
                 jwt=token,
                 model=slug,
-                prompt=request.prompt,
+                prompt=prompt,
                 prompt_command=model_config["prompt_command"],
                 start_command=model_config["start_command"],
-                references=references,
+                references=sent,
                 seconds=request.duration_seconds,
                 output=request.output_path,
                 max_session_seconds=self._config["session"]["max_session_seconds"],
@@ -654,8 +734,9 @@ class ReactorProvider:
             check=_check_shot_file(request.output_path, self.name),
             model=slug,
             estimated_usd=estimate,
-            references=[str(reference) for reference in references],
+            references=[str(reference) for reference in sent],
             skipped_references=[str(reference) for reference in skipped],
+            fallback_reason=fallback_reason,
             warnings=warnings,
         )
 
@@ -671,7 +752,8 @@ class StubShotProvider:
 
     def generate(self, request: ShotRequest) -> ShotResult:
         binary = require_binary("ffmpeg")
-        digest = hashlib.sha256(request.prompt.encode("utf-8")).hexdigest()
+        prompt = _styled_prompt(request)
+        digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         hue = int(digest[:4], 16) % 360
         request.output_path.parent.mkdir(parents=True, exist_ok=True)
         run_media_command(

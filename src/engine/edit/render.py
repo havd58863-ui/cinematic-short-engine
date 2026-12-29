@@ -25,6 +25,25 @@ from engine.contracts import EDL, ElementDecision, ElementKind, StrictModel, Sub
 
 DEFAULT_FPS = 30
 DEFAULT_RESOLUTION = (1080, 1920)
+DEFAULT_TRANSITION_SECONDS = 0.4
+# xfade names that exist in FFmpeg 5.1 (the core image's build).
+XFADE_TRANSITIONS = (
+    "fade",
+    "dissolve",
+    "wipeleft",
+    "wiperight",
+    "wipeup",
+    "wipedown",
+    "slideleft",
+    "slideright",
+    "slideup",
+    "slidedown",
+    "circleopen",
+    "circleclose",
+    "radial",
+    "smoothleft",
+    "smoothright",
+)
 ASS_FONT = "Noto Sans"
 _ASS_HEADER_LINES = (
     "[Script Info]",
@@ -56,6 +75,11 @@ class RenderResult(StrictModel):
     elements: int = Field(ge=1)
     cues: int = Field(ge=0)
     subtitle_path: str
+    # The master follows the mastered voice: these say what was actually mixed in.
+    audio_seconds: float = Field(default=0.0, ge=0)
+    music: bool = False
+    sfx: int = Field(default=0, ge=0)
+    transitions: int = Field(default=0, ge=0)
 
 
 def require_binary(name: str) -> str:
@@ -187,23 +211,37 @@ def _trim_start(element: ElementDecision) -> float:
     return value
 
 
-def _color_filter(element: ElementDecision, *, width: int, height: int, fps: int, label: str) -> str:
+def _color_filter(
+    element: ElementDecision,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    label: str,
+    seconds: float | None = None,
+) -> str:
     color = str(element.parameters.get("color", "")).lstrip("#")
     if len(color) != 6:
         raise MediaError(
             f"Element {element.name!r} needs parameters.color as a 6-digit hex value, got {color!r}"
         )
     _, duration = _element_seconds(element)
+    length = duration if seconds is None else seconds
+    # fps/setsar are explicit: xfade refuses an input whose frame rate it cannot read.
     return (
-        f"color=c=0x{color}:s={width}x{height}:r={fps}:d={duration:.3f},"
-        f"format=yuv420p[{label}]"
+        f"color=c=0x{color}:s={width}x{height}:r={fps}:d={length:.3f},"
+        f"fps={fps},setsar=1,format=yuv420p[{label}]"
     )
 
 
 def _build_timeline(
-    edl: EDL, *, width: int, height: int, fps: int
+    edl: EDL, *, width: int, height: int, fps: int, tail_seconds: float = 0.0
 ) -> tuple[list[list[str]], list[str], list[str]]:
-    """Turn the EDL into FFmpeg input groups plus the chains that yield [vN] labels."""
+    """Turn the EDL into FFmpeg input groups plus the chains that yield [vN] labels.
+
+    `tail_seconds` renders every clip slightly longer: an xfade overlaps two clips, so
+    each one needs spare frames at its end or the cut would shorten the film.
+    """
     file_inputs: list[list[str]] = []
     filters: list[str] = []
     labels: list[str] = []
@@ -218,9 +256,19 @@ def _build_timeline(
             )
         expected_start = start + duration
         label = f"v{index}"
+        render_seconds = round(duration + tail_seconds, 3)
 
         if element.kind is ElementKind.COLOR:
-            filters.append(_color_filter(element, width=width, height=height, fps=fps, label=label))
+            filters.append(
+                _color_filter(
+                    element,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    label=label,
+                    seconds=render_seconds,
+                )
+            )
         elif element.kind is ElementKind.IMAGE:
             path = _media_path(element)
             file_inputs.append(
@@ -230,7 +278,7 @@ def _build_timeline(
                     "-framerate",
                     str(fps),
                     "-t",
-                    f"{duration:.3f}",
+                    f"{render_seconds:.3f}",
                     "-i",
                     str(path),
                 ]
@@ -238,7 +286,7 @@ def _build_timeline(
             filters.append(
                 f"[{len(file_inputs) - 1}:v]"
                 f"{_fit_chain(element, width=width, height=height)},"
-                f"fps={fps},setsar=1,format=yuv420p[{label}]"
+                f"fps={fps},setsar=1,format=yuv420p,fps={fps},setsar=1[{label}]"
             )
         else:
             path = _media_path(element)
@@ -247,7 +295,7 @@ def _build_timeline(
                     "-ss",
                     f"{_trim_start(element):.3f}",
                     "-t",
-                    f"{duration:.3f}",
+                    f"{render_seconds:.3f}",
                     "-i",
                     str(path),
                 ]
@@ -255,11 +303,122 @@ def _build_timeline(
             filters.append(
                 f"[{len(file_inputs) - 1}:v]"
                 f"{_fit_chain(element, width=width, height=height)},"
-                f"fps={fps},setsar=1,tpad=stop_mode=clone:stop_duration={duration:.3f},"
-                f"trim=duration={duration:.3f},setpts=PTS-STARTPTS,format=yuv420p[{label}]"
+                f"fps={fps},setsar=1,tpad=stop_mode=clone:stop_duration={render_seconds:.3f},"
+                f"trim=duration={render_seconds:.3f},setpts=PTS-STARTPTS,fps={fps},"
+                f"setsar=1,format=yuv420p[{label}]"
             )
         labels.append(f"[{label}]")
     return file_inputs, filters, labels
+
+
+def _transition_for(element: ElementDecision) -> str:
+    """The xfade name this element asks for, or a soft fade when it names no known one."""
+    raw = str(element.parameters.get("transition_in") or "fade").strip().lower()
+    return raw if raw in XFADE_TRANSITIONS else "fade"
+
+
+def _xfade_chain(
+    edl: EDL, labels: Sequence[str], *, seconds: float
+) -> tuple[str, list[str], float]:
+    """Cross-fade the labelled clips at their real boundaries, keeping the timeline intact.
+
+    Every clip was rendered `seconds` longer, so a transition centred on each original
+    boundary costs no duration and the audio stays where it was cut.
+    """
+    filters: list[str] = []
+    durations = [element.duration_seconds or 0.0 for element in edl.elements]
+    current = labels[0].strip("[]")
+    offset = 0.0
+    for index in range(1, len(labels)):
+        offset = round(offset + durations[index - 1], 3)
+        name = _transition_for(edl.elements[index])
+        target = f"x{index}"
+        filters.append(
+            f"[{current}]{labels[index]}xfade=transition={name}:"
+            f"duration={seconds:.3f}:offset={offset:.3f}[{target}]"
+        )
+        current = target
+    return current, filters, round(sum(durations) + seconds, 3)
+
+
+def media_seconds(path: str | pathlib.Path, *, ffprobe: str | None = None) -> float:
+    """The real duration of a media file; the voice is the clock, so this is measured."""
+    binary = ffprobe or require_binary("ffprobe")
+    completed = subprocess.run(
+        [
+            binary,
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0 or not completed.stdout.strip():
+        raise MediaError(f"ffprobe could not read the length of {path}")
+    return float(completed.stdout.strip())
+
+
+def _audio_chain(
+    audio_index: int,
+    *,
+    total: float,
+    music_index: int | None,
+    music_gain_db: float,
+    music_fade_in: float,
+    music_fade_out: float,
+    ducking: str,
+    sfx: Sequence[tuple[int, float, float]],
+) -> list[str]:
+    """Voice at the house target, an optional ducked bed and recorded cues, never a cut."""
+    voice = (
+        f"[{audio_index}:a]aformat=channel_layouts=stereo,aresample=48000,"
+        "loudnorm=I=-14:TP=-1:LRA=11,aresample=48000"
+    )
+    if music_index is None and not sfx:
+        return [f"{voice},apad,atrim=0:{total:.3f}[aout]"]
+
+    chains: list[str] = []
+    if music_index is None:
+        chains.append(f"{voice}[voiceout]")
+        mix = ["[voiceout]"]
+    else:
+        chains.append(f"{voice},asplit=2[voiceout][sidechain]")
+        mix = ["[voiceout]"]
+        fade_out_start = max(round(total - music_fade_out, 3), 0.0)
+        chains.append(
+            f"[{music_index}:a]aformat=channel_layouts=stereo,aresample=48000,"
+            f"volume={music_gain_db:.1f}dB,atrim=0:{total:.3f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d={music_fade_in:.2f},"
+            f"afade=t=out:st={fade_out_start:.3f}:d={music_fade_out:.2f}[bed]"
+        )
+        if ducking == "sidechain":
+            chains.append(
+                "[bed][sidechain]sidechaincompress=threshold=0.06:ratio=8:"
+                "attack=15:release=350:makeup=1[musicduck]"
+            )
+        else:
+            chains.append("[bed]anull[musicduck]")
+        mix.append("[musicduck]")
+
+    for order, (input_index, at_seconds, gain_db) in enumerate(sfx):
+        delay_ms = int(round(at_seconds * 1000))
+        chains.append(
+            f"[{input_index}:a]aformat=channel_layouts=stereo,aresample=48000,"
+            f"volume={gain_db:.1f}dB,adelay=delays={delay_ms}:all=1[sfx{order}]"
+        )
+        mix.append(f"[sfx{order}]")
+
+    chains.append(
+        f"{''.join(mix)}amix=inputs={len(mix)}:duration=first:normalize=0,"
+        f"apad,atrim=0:{total:.3f}[aout]"
+    )
+    return chains
 
 
 def render_edl(
@@ -272,8 +431,21 @@ def render_edl(
     fps: int = DEFAULT_FPS,
     resolution: tuple[int, int] = DEFAULT_RESOLUTION,
     ffmpeg: str | None = None,
+    transitions: bool = True,
+    transition_seconds: float = DEFAULT_TRANSITION_SECONDS,
+    music_path: str | pathlib.Path | None = None,
+    music_gain_db: float = -20.0,
+    music_fade_in: float = 1.2,
+    music_fade_out: float = 1.5,
+    music_ducking: str = "sidechain",
+    sfx: Sequence[tuple[str | pathlib.Path, float, float]] = (),
 ) -> RenderResult:
-    """Render one vertical master: EDL media to 1080x1920@30, burned cues, normalised audio."""
+    """Render one vertical master: EDL media to 1080x1920@30, burned cues, mixed audio.
+
+    The master is as long as the mastered voice, never shorter: the last word is never
+    trimmed away, a small tail of silence is kept, and the video holds its final frame
+    for whatever the narration adds past the cut.
+    """
     binary = ffmpeg or require_binary("ffmpeg")
     audio = pathlib.Path(audio_path)
     if not audio.is_file():
@@ -282,13 +454,33 @@ def render_edl(
     output.parent.mkdir(parents=True, exist_ok=True)
 
     width, height = resolution
-    file_inputs, filters, labels = _build_timeline(edl, width=width, height=height, fps=fps)
-    total = max(start + duration for start, duration in map(_element_seconds, edl.elements))
-    if edl.total_duration_seconds is not None and edl.total_duration_seconds < total - 0.001:
+    timeline_total = max(start + duration for start, duration in map(_element_seconds, edl.elements))
+    if edl.total_duration_seconds is not None and edl.total_duration_seconds < timeline_total - 0.001:
         raise MediaError(
             f"EDL total_duration_seconds={edl.total_duration_seconds} is shorter than its elements "
-            f"({total:.2f}s)"
+            f"({timeline_total:.2f}s)"
         )
+    shortest = min(duration for _, duration in map(_element_seconds, edl.elements))
+    cross_fade = (
+        round(min(transition_seconds, shortest / 3), 3)
+        if transitions and len(edl.elements) > 1 and transition_seconds > 0
+        else 0.0
+    )
+    tail = cross_fade if cross_fade else 0.0
+
+    file_inputs, filters, labels = _build_timeline(
+        edl, width=width, height=height, fps=fps, tail_seconds=tail
+    )
+    audio_seconds = round(media_seconds(audio), 3)
+    total = round(max(timeline_total, audio_seconds), 3)
+
+    music = pathlib.Path(music_path) if music_path else None
+    if music is not None and not music.is_file():
+        raise MediaError(f"Music input is missing: {music}")
+    cue_files = [(pathlib.Path(path), at, gain) for path, at, gain in sfx]
+    for path, _at, _gain in cue_files:
+        if not path.is_file():
+            raise MediaError(f"SFX input is missing: {path}")
 
     with tempfile.TemporaryDirectory(prefix="cine-render-") as work:
         workdir = pathlib.Path(work)
@@ -297,12 +489,41 @@ def render_edl(
         )
 
         audio_index = len(file_inputs)
-        filters.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0[vcat]")
-        filters.append("[vcat]subtitles=subs.ass[vout]")
+        if cross_fade:
+            video_label, xfade_filters, produced = _xfade_chain(
+                edl, labels, seconds=cross_fade
+            )
+            filters.extend(xfade_filters)
+        else:
+            filters.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0[vcat]")
+            video_label, produced = "vcat", timeline_total
+        pad = max(round(total - produced, 3), 0.0)
+        pad_filter = f"tpad=stop_mode=clone:stop_duration={pad:.3f}," if pad > 0.001 else ""
         filters.append(
-            f"[{audio_index}:a]aformat=channel_layouts=stereo,aresample=48000,"
-            "loudnorm=I=-14:TP=-1:LRA=11,aresample=48000,"
-            f"apad,atrim=0:{total:.3f}[aout]"
+            f"[{video_label}]{pad_filter}trim=duration={total:.3f},"
+            "setpts=PTS-STARTPTS,subtitles=subs.ass[vout]"
+        )
+
+        next_index = audio_index + 1
+        music_index = None
+        if music is not None:
+            music_index = next_index
+            next_index += 1
+        sfx_entries = []
+        for _path, at_seconds, gain_db in cue_files:
+            sfx_entries.append((next_index, at_seconds, gain_db))
+            next_index += 1
+        filters.extend(
+            _audio_chain(
+                audio_index,
+                total=total,
+                music_index=music_index,
+                music_gain_db=music_gain_db,
+                music_fade_in=music_fade_in,
+                music_fade_out=music_fade_out,
+                ducking=music_ducking,
+                sfx=sfx_entries,
+            )
         )
 
         command = [
@@ -313,6 +534,10 @@ def render_edl(
             *chain.from_iterable(file_inputs),
             "-i",
             str(audio.resolve()),
+            *(("-i", str(music.resolve())) if music is not None else ()),
+            *chain.from_iterable(
+                ("-i", str(path.resolve())) for path, _at, _gain in cue_files
+            ),
             "-filter_complex",
             ";".join(filters),
             "-map",
@@ -344,8 +569,6 @@ def render_edl(
             "2",
             "-movflags",
             "+faststart",
-            "-t",
-            f"{total:.3f}",
             str(output.resolve()),
         ]
         run_media_command(command, cwd=workdir)
@@ -359,8 +582,12 @@ def render_edl(
 
     return RenderResult(
         output_path=str(output),
-        duration_seconds=round(total, 3),
+        duration_seconds=total,
         elements=len(edl.elements),
         cues=len(cues),
         subtitle_path=str(subtitle_target),
+        audio_seconds=audio_seconds,
+        music=music is not None,
+        sfx=len(cue_files),
+        transitions=len(labels) - 1 if cross_fade else 0,
     )

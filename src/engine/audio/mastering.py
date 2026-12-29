@@ -11,6 +11,7 @@ import json
 import math
 import pathlib
 import re
+import subprocess
 from typing import Any
 
 from pydantic import Field
@@ -22,6 +23,8 @@ from engine.qa.gates import measure_loudness
 
 _LOUDNESS_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}")
 _SILENCE_LUFS = -70.0
+TAIL_PAD_SECONDS = 0.6
+CLOSING_FADE_SECONDS = 0.15
 
 
 class MasteringResult(StrictModel):
@@ -31,6 +34,23 @@ class MasteringResult(StrictModel):
     lufs_before: float
     lufs_after: float
     true_peak_dbtp: float
+    # The natural tail the master keeps so the last word is never clipped away.
+    duration_seconds: float = Field(default=0.0, ge=0)
+    tail_pad_seconds: float = Field(default=0.0, ge=0)
+    fade_out_seconds: float = Field(default=0.0, ge=0)
+
+
+def source_seconds(path: pathlib.Path, ffprobe: str) -> float:
+    """The narration's real length; the jump to the pad and the fade are computed from it."""
+    completed = subprocess.run(
+        [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0 or not completed.stdout.strip():
+        raise MediaError(f"ffprobe could not read the length of {path}")
+    return float(completed.stdout.strip())
 
 
 def _measure_source(path: pathlib.Path, ffmpeg: str) -> dict[str, Any]:
@@ -62,7 +82,10 @@ def master_audio(
     target_lufs: float | None = None,
     true_peak_dbtp: float | None = None,
     ffmpeg: str | None = None,
+    tail_pad_seconds: float = TAIL_PAD_SECONDS,
+    fade_out_seconds: float = CLOSING_FADE_SECONDS,
 ) -> MasteringResult:
+    """Normalise the narration and keep a natural tail, never a cut on the last word."""
     binary = ffmpeg or require_binary("ffmpeg")
     technical = load_quality_gates_config(config_dir)["technical"]
     lufs = technical["loudness_target_lufs"] if target_lufs is None else target_lufs
@@ -87,6 +110,18 @@ def master_audio(
         chain = f"loudnorm=I={lufs}:TP={peak}:LRA=11,aresample=48000"
         mode = "dynamic"
 
+    # The pad and the fade exist so the final word is spoken, then released. The fade
+    # sits entirely inside the pad, so no spoken sample is attenuated.
+    spoken = source_seconds(src, require_binary("ffprobe"))
+    pad = max(tail_pad_seconds, 0.0)
+    fade = min(max(fade_out_seconds, 0.0), pad) if pad else 0.0
+    tail = ""
+    if pad:
+        tail = f",apad=pad_dur={pad:.3f}"
+        if fade:
+            fade_start = round(spoken + pad - fade, 3)
+            tail += f",afade=t=out:st={max(fade_start, 0.0):.3f}:d={fade:.3f}"
+
     run_media_command(
         [
             binary,
@@ -96,7 +131,7 @@ def master_audio(
             "-i",
             str(src),
             "-af",
-            f"aformat=channel_layouts=stereo,{chain}",
+            f"aformat=channel_layouts=stereo,{chain}{tail}",
             "-ar",
             "48000",
             "-ac",
@@ -116,4 +151,7 @@ def master_audio(
         lufs_before=round(measured_i, 2) if math.isfinite(measured_i) else -99.0,
         lufs_after=after.integrated_lufs,
         true_peak_dbtp=after.true_peak_dbtp,
+        duration_seconds=round(spoken + pad, 3),
+        tail_pad_seconds=pad,
+        fade_out_seconds=fade,
     )

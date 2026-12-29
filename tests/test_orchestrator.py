@@ -565,3 +565,64 @@ def test_a_missing_ollama_server_hints_at_the_stub_mode(tmp_path: pathlib.Path) 
     assert outcome.result.status.value == "failed"
     assert "--script-mode stub" in outcome.result.error
     assert "connection refused" in outcome.result.error
+
+
+def test_an_offline_run_records_the_skipped_music_and_cues(tmp_path: pathlib.Path) -> None:
+    result = run_pipeline(_request(tmp_path))
+
+    assert result["ok"] is True, result.get("error")
+    run_dir = tmp_path / "run"
+    music = json.loads((run_dir / "music.json").read_text(encoding="utf-8"))
+    sfx = json.loads((run_dir / "sfx.json").read_text(encoding="utf-8"))
+    assert music["status"] == "skipped"
+    assert "offline" in music["reason"]
+    assert sfx["cues"] == []
+    assert sfx["skipped"] and all("offline" in reason for reason in sfx["skipped"])
+
+    metrics = _manifest(run_dir)["stages"]["08_edit"]["metrics"]
+    assert metrics["music"] == "skipped"
+    assert "offline" in metrics["music_reason"]
+    assert metrics["sfx"] == 0
+    assert metrics["transitions"] == 2
+    assert metrics["duration_seconds"] >= metrics["audio_seconds"]
+
+
+def test_every_beat_keeps_its_own_shot_and_prompt(tmp_path: pathlib.Path) -> None:
+    result = run_pipeline(_request(tmp_path))
+
+    assert result["ok"] is True, result.get("error")
+    run_dir = tmp_path / "run"
+    script = json.loads((run_dir / "script.json").read_text(encoding="utf-8"))
+    storyboard = json.loads((run_dir / "storyboard.json").read_text(encoding="utf-8"))
+    from engine.validation import load_script_constraints
+
+    fields = load_script_constraints(AccountId.PSYCHOLOGY).spoken_fields
+    beats = [shot["name"].split("_", 2)[2] for shot in storyboard["shots"]]
+    # A five second test clip uses the three-beat shape, and each beat gets its own shot.
+    assert len(beats) == len(set(beats)) == 3
+    assert set(beats) == {"hook", "psychological_mechanism", "final_line"}
+    assert set(beats) <= set(fields)
+    for shot in storyboard["shots"]:
+        beat = shot["name"].split("_", 2)[2].replace("_", " ")
+        assert f"The {beat} beat says:" in shot["prompt"]
+        assert "Poetic Stillness" in shot["prompt"]
+    assert script["hook"][:12] in storyboard["shots"][0]["prompt"]
+
+    line_metrics = _manifest(run_dir)["stages"]["07_generation"]["metrics"]
+    assert json.loads(line_metrics["models"]) == {"stub": 3}
+    assert line_metrics["model_fallbacks"] == 0
+
+
+def test_a_beat_without_its_own_shot_is_named(tmp_path: pathlib.Path) -> None:
+    from types import SimpleNamespace
+
+    from engine.orchestrator.timing import beats_without_shots
+
+    script = {"hook": "one two", "curiosity": "three four", "final_line": "five"}
+    plan = [
+        SimpleNamespace(beat="hook"),
+        SimpleNamespace(beat="hook"),
+        SimpleNamespace(beat="final_line"),
+    ]
+
+    assert beats_without_shots(script, ["hook", "curiosity", "final_line"], plan) == ["curiosity"]

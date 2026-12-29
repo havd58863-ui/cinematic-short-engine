@@ -26,6 +26,7 @@ from engine.config import load_references_config
 from engine.contracts import AccountId, Storyboard, StrictModel
 from engine.edit.render import require_binary, run_media_command
 from engine.qa.gates import probe_media
+from engine.visuals.style import apply_style, assert_style_isolated
 
 REFERENCES_NAME = "references.json"
 REFERENCES_DIR = "references"
@@ -333,10 +334,18 @@ class CloudflareReferenceProvider:
         )
 
 
+def _styled_reference_prompt(prompt: str, account: Any) -> str:
+    """Reference images carry the account's art direction, and only that account's."""
+    styled = apply_style(prompt, account)
+    assert_style_isolated(styled, account)
+    return styled
+
+
 def character_prompt(storyboard: Storyboard) -> str:
-    return (
+    return _styled_reference_prompt(
         f"Recurring protagonist for the {storyboard.account.value} account: one face, "
-        "one wardrobe, consistent across every shot of this piece."
+        "one wardrobe, consistent across every shot of this piece.",
+        storyboard.account,
     )
 
 
@@ -358,7 +367,9 @@ def reference_requests(
                 account=storyboard.account,
                 role="scene",
                 shot_id=shot.name,
-                prompt=f"Scene reference for {shot.name}: {shot.prompt}"[:200],
+                prompt=_styled_reference_prompt(
+                    f"Scene reference for {shot.name}: {shot.prompt}"[:200], storyboard.account
+                ),
                 output_path=directory / f"{shot.name}_scene.png",
             )
         )

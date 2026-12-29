@@ -74,3 +74,95 @@ def test_duration_mismatch_is_named(
 def test_missing_file_is_refused(tmp_path: pathlib.Path) -> None:
     with pytest.raises(MediaError, match="missing file"):
         run_quality_gates(tmp_path / "absent.mp4")
+
+
+def test_a_deliberate_tail_is_not_reported_as_dead_silence(
+    tmp_path: pathlib.Path, make_tone: Callable[..., pathlib.Path], ffmpeg_binary: str
+) -> None:
+    from engine.edit.render import run_media_command
+
+    speech = make_tone(tmp_path / "speech.wav", 2.0)
+    video = tmp_path / "tail.mp4"
+    run_media_command(
+        [
+            ffmpeg_binary,
+            "-hide_banner",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x12405A:s=1080x1920:r=30:d=2.8",
+            "-i",
+            str(speech),
+            "-af",
+            "apad=pad_dur=0.8",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-t",
+            "2.8",
+            str(video),
+        ]
+    )
+
+    strict = run_quality_gates(video, expected_duration=2.8)
+    assert "dead_silence" in _failures(strict)
+
+    tailed = run_quality_gates(
+        video, expected_duration=2.8, intentional_tail_seconds=0.8
+    )
+    assert "dead_silence" not in [check.name for check in tailed.checks if not check.ok]
+
+
+def test_silence_before_the_tail_is_still_a_failure(
+    tmp_path: pathlib.Path, ffmpeg_binary: str
+) -> None:
+    from engine.edit.render import run_media_command
+
+    video = tmp_path / "gap.mp4"
+    run_media_command(
+        [
+            ffmpeg_binary,
+            "-hide_banner",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x12405A:s=1080x1920:r=30:d=3.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:sample_rate=48000:duration=1.0",
+            "-af",
+            "apad=pad_dur=2.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-t",
+            "3.0",
+            str(video),
+        ]
+    )
+
+    report = run_quality_gates(video, expected_duration=3.0, intentional_tail_seconds=0.5)
+    assert "dead_silence" in [check.name for check in report.checks if not check.ok]

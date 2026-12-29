@@ -272,8 +272,8 @@ class StubTTSProvider:
                 f"sine=frequency=220:sample_rate=48000:duration={seconds:.3f}",
                 "-af",
                 "volume=-20dB",
-                "-t",
-                f"{seconds:.3f}",
+                # No strict -t: the source already ends on its own, and a second cap could
+                # shave the final sample of a real performance in a future provider.
                 "-ac",
                 "2",
                 "-ar",

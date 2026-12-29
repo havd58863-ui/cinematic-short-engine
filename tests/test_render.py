@@ -216,3 +216,89 @@ def test_render_mixes_image_video_and_colour_into_a_gated_master(
 
     report = run_quality_gates(result.output_path, expected_duration=5.0)
     assert report.ok, report.failures
+
+
+def test_transitions_are_cross_fades_and_never_shorten_the_voice(
+    tmp_path: pathlib.Path, make_tone: Callable[..., pathlib.Path]
+) -> None:
+    request = SliceRequest(output_dir=tmp_path, duration_seconds=6.0)
+    edl, _, cues = demo_direction(request)
+    # A voice 0.3 s longer than the cut: the master must follow the voice, not the cut.
+    audio = make_tone(tmp_path / "voice.wav", 6.3)
+
+    result = render_edl(edl, cues, audio, tmp_path / "final.mp4", preset="ultrafast")
+
+    assert result.transitions == 2
+    assert result.audio_seconds == pytest.approx(6.3, abs=0.05)
+    assert result.duration_seconds == pytest.approx(6.3, abs=0.02)
+    probe = probe_media(result.output_path)
+    assert probe.duration_seconds == pytest.approx(6.3, abs=0.08)
+
+
+def test_the_mix_ducking_fades_and_cues_are_real_filters(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    make_tone: Callable[..., pathlib.Path],
+) -> None:
+    request = SliceRequest(output_dir=tmp_path, duration_seconds=5.0)
+    edl, _, cues = demo_direction(request)
+    audio = make_tone(tmp_path / "voice.wav", 5.0)
+    music = make_tone(tmp_path / "music.wav", 6.0, gain_db=-6.0)
+    cue = make_tone(tmp_path / "whoosh.wav", 0.5)
+    output = tmp_path / "final.mp4"
+    commands: list[list[str]] = []
+
+    def record(command, cwd=None):
+        commands.append(list(command))
+        output.write_bytes(b"a master ffmpeg would have written")
+
+    monkeypatch.setattr("engine.edit.render.run_media_command", record)
+
+    result = render_edl(
+        edl,
+        cues,
+        audio,
+        output,
+        preset="ultrafast",
+        music_path=music,
+        sfx=[(cue, 1.0, -14.0)],
+    )
+
+    command = commands[-1]
+    graph = command[command.index("-filter_complex") + 1]
+    assert "sidechaincompress" in graph
+    assert "afade=t=in:st=0:d=1.20" in graph
+    assert "afade=t=out" in graph
+    assert "adelay=delays=1000:all=1" in graph
+    assert "amix=inputs=3" in graph
+    # A recorded cue and a downloaded bed only: nothing is generated here.
+    assert "sine" not in graph
+    assert "aevalsrc" not in graph
+    assert "-shortest" not in command
+    assert result.music is True
+    assert result.sfx == 1
+
+
+def test_a_bed_and_a_cue_still_pass_the_gates(
+    tmp_path: pathlib.Path, make_tone: Callable[..., pathlib.Path]
+) -> None:
+    request = SliceRequest(output_dir=tmp_path, duration_seconds=5.0)
+    edl, _, cues = demo_direction(request)
+    audio = make_tone(tmp_path / "voice.wav", 5.0)
+    music = make_tone(tmp_path / "music.wav", 6.0, gain_db=-6.0)
+    cue = make_tone(tmp_path / "impact.wav", 0.4)
+
+    result = render_edl(
+        edl,
+        cues,
+        audio,
+        tmp_path / "final.mp4",
+        preset="ultrafast",
+        music_path=music,
+        sfx=[(cue, 0.35, -10.0)],
+    )
+
+    report = run_quality_gates(result.output_path, expected_duration=5.0)
+    assert report.ok, report.failures
+    assert report.loudness is not None
+    assert abs(report.loudness.integrated_lufs + 14.0) <= 1.5
