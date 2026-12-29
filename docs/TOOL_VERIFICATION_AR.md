@@ -16,7 +16,7 @@
 |---|---|---|
 | الأساس والبحث والكتابة والبوت | ✅ مثبّت ومستورد | بيئة Python 3.12: Prefect وPydantic وReactor SDK وGoogle GenAI وTrends وyt-dlp وOllama client وLanguageTool client وTelegram والعربية كلها استُوردت |
 | إشارات SEO الحية | ✅ تعمل | Autocomplete أعاد اقتراحات، TrendsPy أعاد 169 صفًا، Wikipedia Pageviews أعاد 1000 مقال، Google News RSS أعاد 100 خبر، وyt-dlp أعاد Metadata بلا تنزيل وسائط |
-| الوسائط والصوت | ✅ مثبّت ومستورد/مُشغّل | OpenCV وPySceneDetect وMoviePy وPedalboard وPyLoudnorm وsoundfile وfaster-whisper؛ وFFmpeg ركّب وجرّب xfade وlibass وقاس LUFS |
+| الوسائط والصوت | ✅ مثبّت ومستورد/مُشغّل | OpenCV وPySceneDetect وPedalboard وPyLoudnorm وsoundfile وfaster-whisper؛ وFFmpeg ركّب وجرّب xfade وlibass وقاس LUFS |
 | ML للأفكار | ✅ مثبّت ومستورد | Sentence Transformers وBERTopic وKeyBERT وUMAP/HDBSCAN مع **PyTorch CPU**؛ البيئة 1.6GB بدل 6.0GB بعد إزالة مكتبات CUDA عديمة الفائدة |
 | محاذاة الكلمات | ✅ مثبّت ومستورد | WhisperX في صورة مستقلة؛ عزل إلزامي لأنه يتعارض مع نطاق HuggingFace Hub الذي تتطلبه مجموعة ML |
 | بديل الصوت الطارئ | ✅ مثبّت ومستورد | Kokoro وKPipeline مع PyTorch CPU؛ توليد العينة نفسها اختبار لاحق داخل صورة فيها espeak-ng |

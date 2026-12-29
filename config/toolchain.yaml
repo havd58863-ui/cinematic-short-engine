@@ -26,7 +26,7 @@ status_values:
 image_profiles:
   base: [prefect, pydantic]
   core: [trendspy, feedparser, yt_dlp, screenplain, reactor_sdk, google_genai, telegram_bot, languagetool]
-  media: [ffmpeg, moviepy_opencv_scenedetect, pedalboard_pyloudnorm, faster_whisper]
+  media: [ffmpeg, opencv_scenedetect, pedalboard_pyloudnorm, faster_whisper]
   ml: [sentence_transformers, bertopic, keybert]
   align: [ffmpeg, whisperx]
   voice-fallback: [kokoro]
@@ -184,15 +184,15 @@ tools:
     install: {mode: apt_in_docker}
     binaries: [ffmpeg, ffprobe]
     verification: {status: verified_local_install_and_smoke, evidence: "Local FFmpeg 7.0.2 rendered test media, xfade and ASS filter availability were confirmed."}
-  - id: moviepy_opencv_scenedetect
-    name: MoviePy + OpenCV + PySceneDetect
+  - id: opencv_scenedetect
+    name: OpenCV + PySceneDetect
     stage: media_analysis_and_edit_helpers
     role: "Media helpers, frame analysis and scene-boundary support"
-    version: "MoviePy 2.2.1; OpenCV 5.0.0.93; PySceneDetect 0.7.2"
-    license: "MIT / Apache-2.0 / BSD-3-Clause"
+    version: "OpenCV 5.0.0.93; PySceneDetect 0.7.2"
+    license: "Apache-2.0 / BSD-3-Clause"
     install: {mode: python_lock, lock: requirements/locks/media.txt, image_group: media}
-    python_modules: [moviepy, cv2, scenedetect]
-    verification: {status: verified_local_install_and_import, evidence: "All imported under Python 3.12. Dissolve calibration remains a QA implementation task."}
+    python_modules: [cv2, scenedetect]
+    verification: {status: verified_local_install_and_import, evidence: "Both imported under Python 3.12. Dissolve calibration remains a QA implementation task."}
   - id: pedalboard_pyloudnorm
     name: Pedalboard + PyLoudnorm
     stage: audio_mastering
