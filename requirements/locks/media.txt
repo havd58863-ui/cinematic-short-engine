@@ -31,7 +31,7 @@ attrs==26.1.0
     #   cyclopts
     #   jsonschema
     #   referencing
-av==19.0.1
+av==19.1.0
     # via faster-whisper
 beartype==0.23.1
     # via py-key-value-aio
@@ -90,7 +90,7 @@ fastapi==0.151.0
     # via prefect
 faster-whisper==1.2.1
     # via cinematic-short-engine (pyproject.toml)
-filelock==4.2.4
+filelock==4.7.0
     # via huggingface-hub
 flatbuffers==25.12.19
     # via onnxruntime
@@ -195,7 +195,7 @@ numpy==2.5.4
     #   scenedetect-headless
     #   scipy
     #   soundfile
-oauthlib==4.0.0
+oauthlib==4.0.1
     # via requests-oauthlib
 onnxruntime==1.31.0
     # via faster-whisper
@@ -203,7 +203,7 @@ opencv-python-headless==5.0.0.93
     # via
     #   cinematic-short-engine (pyproject.toml)
     #   scenedetect-headless
-opentelemetry-api==1.45.1
+opentelemetry-api==1.46.2
     # via
     #   fastapi
     #   prefect
@@ -336,7 +336,7 @@ scenedetect-headless==0.7.2
     # via cinematic-short-engine (pyproject.toml)
 scipy==1.18.1
     # via pyloudnorm
-semver==3.1.0
+semver==3.2.2
     # via prefect
 shellingham==1.5.4
     # via typer

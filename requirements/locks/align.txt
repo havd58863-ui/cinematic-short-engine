@@ -42,7 +42,7 @@ attrs==26.1.0
     #   cyclopts
     #   jsonschema
     #   referencing
-av==19.0.1
+av==19.1.0
     # via faster-whisper
 beartype==0.23.1
     # via py-key-value-aio
@@ -109,7 +109,7 @@ fastapi==0.151.0
     # via prefect
 faster-whisper==1.2.1
     # via whisperx
-filelock==4.2.4
+filelock==4.7.0
     # via
     #   huggingface-hub
     #   pyannote-pipeline
@@ -241,7 +241,7 @@ narwhals==2.27.1
     # via scikit-learn
 networkx==3.7
     # via torch
-nltk==3.10.3
+nltk==3.10.4
     # via whisperx
 numpy==2.5.4
     # via
@@ -261,13 +261,13 @@ numpy==2.5.4
     #   torchvision
     #   transformers
     #   whisperx
-oauthlib==4.0.0
+oauthlib==4.0.1
     # via requests-oauthlib
 omegaconf==2.4.0
     # via whisperx
 onnxruntime==1.31.0
     # via faster-whisper
-opentelemetry-api==1.45.1
+opentelemetry-api==1.46.2
     # via
     #   fastapi
     #   opentelemetry-exporter-http-transport
@@ -278,34 +278,34 @@ opentelemetry-api==1.45.1
     #   prefect
     #   pyannote-audio
     #   pydocket
-opentelemetry-exporter-http-transport==0.66b1
+opentelemetry-exporter-http-transport==0.67b2
     # via opentelemetry-exporter-otlp-proto-http
-opentelemetry-exporter-otlp==1.45.1
+opentelemetry-exporter-otlp==1.46.2
     # via pyannote-audio
-opentelemetry-exporter-otlp-common==0.66b1
+opentelemetry-exporter-otlp-common==0.67b2
     # via
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-exporter-otlp-proto-http
-opentelemetry-exporter-otlp-proto-common==1.45.1
+opentelemetry-exporter-otlp-proto-common==1.46.2
     # via
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-exporter-otlp-proto-http
-opentelemetry-exporter-otlp-proto-grpc==1.45.1
+opentelemetry-exporter-otlp-proto-grpc==1.46.2
     # via opentelemetry-exporter-otlp
-opentelemetry-exporter-otlp-proto-http==1.45.1
+opentelemetry-exporter-otlp-proto-http==1.46.2
     # via opentelemetry-exporter-otlp
-opentelemetry-proto==1.45.1
+opentelemetry-proto==1.46.2
     # via
     #   opentelemetry-exporter-otlp-proto-common
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-exporter-otlp-proto-http
-opentelemetry-sdk==1.45.1
+opentelemetry-sdk==1.46.2
     # via
     #   opentelemetry-exporter-otlp-common
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-exporter-otlp-proto-http
     #   pyannote-audio
-opentelemetry-semantic-conventions==0.66b1
+opentelemetry-semantic-conventions==0.67b2
     # via opentelemetry-sdk
 optuna==5.0.0
     # via pyannote-pipeline
@@ -500,7 +500,7 @@ scipy==1.18.1
     #   pyannote-metrics
     #   pyannote-pipeline
     #   scikit-learn
-semver==3.1.0
+semver==3.2.2
     # via prefect
 setuptools==84.2.0
     # via torch

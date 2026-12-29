@@ -28,6 +28,9 @@ locks:
 	uv pip compile pyproject.toml --extra providers --extra research --extra writing --extra bot --extra subtitles --python-version 3.12 --output-file requirements/locks/core.txt
 	uv pip compile pyproject.toml --extra providers --extra research --extra writing --extra bot --extra subtitles --extra dev --python-version 3.12 --output-file requirements/locks/dev.txt
 	uv pip compile pyproject.toml --extra media --extra audio --extra subtitles --python-version 3.12 --output-file requirements/locks/media.txt
-	uv pip compile pyproject.toml --extra ml --python-version 3.12 --extra-index-url https://download.pytorch.org/whl/cpu --emit-index-url --output-file requirements/locks/ml.txt
+	# The PyTorch CPU index also carries certifi/idna/requests/setuptools/urllib3, so the
+	# default first-index strategy would keep the 2022 releases it still publishes. Compile
+	# with the same strategy as docker/Dockerfile's install so lock and image agree.
+	uv pip compile pyproject.toml --extra ml --python-version 3.12 --extra-index-url https://download.pytorch.org/whl/cpu --emit-index-url --index-strategy unsafe-best-match --output-file requirements/locks/ml.txt
 	uv pip compile pyproject.toml --extra align --python-version 3.12 --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match --emit-index-url --output-file requirements/locks/align.txt
 	uv pip compile pyproject.toml --extra voice-fallback --python-version 3.12 --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match --emit-index-url --output-file requirements/locks/voice-fallback.txt
