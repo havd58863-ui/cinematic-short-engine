@@ -105,6 +105,6 @@ def plan_sfx(
 def _record(path: pathlib.Path, plan: SfxPlan) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = plan.model_dump(mode="json")
-    for cue, entry in zip(plan.cues, payload["cues"]):
+    for cue, entry in zip(plan.cues, payload["cues"], strict=True):
         entry["credit"] = cue.credit
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
