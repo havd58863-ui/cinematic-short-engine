@@ -19,6 +19,7 @@ SPOKEN = ["hook", "curiosity", "psychological_mechanism", "realization", "final_
 
 # Production thresholds come from config/writing_gate.yaml, never from this file.
 PSYCH = load_script_constraints(AccountId.PSYCHOLOGY)
+STORY = load_script_constraints(AccountId.STORYTELLING)
 
 
 def filler(tag: str, count: int) -> str:
@@ -39,6 +40,22 @@ def valid_psych() -> dict:
     }
 
 
+def valid_story() -> dict:
+    return {
+        "account": STORY.account.value,
+        "title": "The Lamp That Waited",
+        "world": "A northern town under low grey light.",
+        "hero_shot": "A lone figure at a rain-bright window.",
+        "cold_open": filler("co", 12),
+        "question": filler("qu", 12),
+        "journey": filler("jo", 55),
+        "discovery": filler("di", 30),
+        "emotional_turn": filler("et", 25),
+        "payoff": filler("pa", 23),
+        "after_image": filler("ai", 12),
+    }
+
+
 def codes(report) -> set[FailureCode]:
     return {issue.code for issue in report.issues}
 
@@ -50,6 +67,21 @@ def test_valid_script_passes():
     assert report.metrics["spoken_words"] == 190
 
 
+def test_a_story_two_beats_a_few_words_short_still_passes():
+    report = validate_script(valid_story(), STORY)
+    assert report.status is ValidationStatus.PASSED, report.issues
+    assert report.metrics["words_emotional_turn"] == 25
+    assert report.metrics["words_payoff"] == 23
+
+
+def test_a_story_beat_below_the_relaxed_floor_still_fails():
+    obj = valid_story()
+    obj["payoff"] = filler("pa", 15)
+    report = validate_script(obj, STORY)
+    assert FailureCode.BEAT_BELOW_MIN in codes(report)
+    assert next(i for i in report.issues if i.code is FailureCode.BEAT_BELOW_MIN).field == "payoff"
+
+
 def test_beat_too_short_names_field_and_deficit():
     obj = valid_psych()
     obj["psychological_mechanism"] = filler("m", 30)
@@ -57,7 +89,8 @@ def test_beat_too_short_names_field_and_deficit():
     assert FailureCode.BEAT_BELOW_MIN in codes(report)
     issue = next(i for i in report.issues if i.code is FailureCode.BEAT_BELOW_MIN)
     assert issue.field == "psychological_mechanism"
-    assert "30" in issue.repair_hint  # exact deficit named, no generic 'make it longer'
+    deficit = PSYCH.beat_budgets["psychological_mechanism"].min_words - 30
+    assert f"by at least {deficit} words" in issue.repair_hint  # exact deficit, not 'make it longer'
 
 
 def test_hook_over_three_seconds_rejected():
@@ -165,7 +198,7 @@ def test_constraints_are_read_from_writing_gate():
     psych = load_script_constraints(AccountId.PSYCHOLOGY)
     story = load_script_constraints(AccountId.STORYTELLING)
     assert psych.total_words == (155, 200)
-    assert psych.beat_budgets["hook"] == BeatBudget(min_words=8, max_words=12)
+    assert psych.beat_budgets["hook"] == BeatBudget(min_words=5, max_words=12)
     assert psych.hook_field == "hook"
     assert psych.hook_max_words == 12
     assert psych.must_differ == [
@@ -176,7 +209,7 @@ def test_constraints_are_read_from_writing_gate():
     assert psych.max_repetition_ratio == 0.15
     assert psych.duplication_threshold == 0.85
     assert story.total_words == (160, 195)
-    assert story.beat_budgets["journey"] == BeatBudget(min_words=53, max_words=82)
+    assert story.beat_budgets["journey"] == BeatBudget(min_words=34, max_words=90)
     assert "hero_shot" in story.required_fields
     edit = load_script_constraints(AccountId.PSYCHOLOGY, task_type="edit")
     assert "edits" in edit.required_fields

@@ -39,12 +39,13 @@ constraints:
     total_words: [155, 200]  # ~70-90 s of narration
     hook_field: hook
     hook_max_words: 12
+    # Per-beat floors/ceilings absorb natural variation; total_words is the aggregate gate.
     beat_budgets:
-      hook: [8, 12]
-      curiosity: [32, 48]
-      psychological_mechanism: [60, 85]
-      realization: [45, 65]
-      final_line: [12, 20]
+      hook: [5, 12]
+      curiosity: [21, 53]
+      psychological_mechanism: [39, 94]
+      realization: [29, 72]
+      final_line: [8, 22]
     must_differ: [[psychological_mechanism, realization], [realization, final_line]]
   account_02_storytelling:
     spoken_fields: [cold_open, question, journey, discovery, emotional_turn, payoff, after_image]
@@ -52,14 +53,15 @@ constraints:
       write: [cold_open, question, journey, discovery, emotional_turn, payoff, after_image, title, world, hero_shot]
       edit: [cold_open, question, journey, discovery, emotional_turn, payoff, after_image, edits, self_scores]
     total_words: [160, 195]  # ~68-85 s of narration; live #20 spoke 190-225 words in 101.6 s
-    beat_budgets:  # scaled with the total so the beat minimums still add up to it
-      cold_open: [10, 19]
-      question: [10, 17]
-      journey: [53, 82]
-      discovery: [30, 48]
-      emotional_turn: [26, 43]
-      payoff: [26, 42]
-      after_image: [9, 16]
+    # Per-beat floors/ceilings absorb natural variation; total_words is the aggregate gate.
+    beat_budgets:
+      cold_open: [7, 19]
+      question: [7, 19]
+      journey: [34, 90]
+      discovery: [20, 53]
+      emotional_turn: [16, 48]
+      payoff: [16, 48]
+      after_image: [6, 18]
     must_differ: [[after_image, hero_shot], [cold_open, question], [discovery, emotional_turn]]
   shared:
     min_english_ratio: 0.95
