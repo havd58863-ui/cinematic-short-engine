@@ -8,6 +8,7 @@ import pytest
 
 from engine.brain.gemini import (
     CLOUDFLARE_MODEL,
+    FLASH_MODEL,
     LITE_FLASH_MODEL,
     MODEL_CHAIN,
     GeminiClient,
@@ -159,3 +160,55 @@ def test_a_cloudflare_draft_still_faces_the_account_gates(stub_transport) -> Non
         ScriptWriter(_client(stub), account=AccountId(PSYCH), repair_attempts=0).write(
             "Why some people go quiet in a conflict."
         )
+
+
+def test_a_read_timeout_moves_to_the_next_model(stub_transport) -> None:
+    stub = stub_transport([TransportError("The read operation timed out"), _gemini_reply()])
+
+    reply = _client(stub).generate_json("write the script")
+
+    assert reply.model == MODEL_CHAIN[1]
+    assert reply.attempts == 2
+
+
+def test_a_raw_timeout_error_is_retryable(stub_transport) -> None:
+    stub = stub_transport([TimeoutError("timed out"), _gemini_reply()])
+
+    reply = _client(stub).generate_json("write the script")
+
+    assert reply.model == MODEL_CHAIN[1]
+    assert reply.attempts == 2
+
+
+def test_a_400_that_mentions_a_timeout_still_stops(stub_transport) -> None:
+    stub = stub_transport([TransportError("HTTP 400: timeout is invalid", status=400)])
+
+    with pytest.raises(GeminiWriterError):
+        _client(stub).generate_json("write the script")
+
+    assert len(stub.calls) == 1
+
+
+def test_503_then_a_read_timeout_walks_the_chain_to_cloudflare(stub_transport) -> None:
+    stub = stub_transport(
+        [
+            TransportError("HTTP 503 Service Unavailable", status=503),
+            TransportError("HTTP 503 Service Unavailable", status=503),
+            TransportError("The read operation timed out"),
+            TransportError("HTTP 503 Service Unavailable", status=503),
+            TransportError("HTTP 503 Service Unavailable", status=503),
+            _cloudflare_reply(),
+        ]
+    )
+    slept: list[float] = []
+
+    reply = _client(stub, sleep=slept.append).generate_json("write the script")
+
+    asked = [call["url"].split("/models/")[-1].split(":")[0] for call in stub.calls[:5]]
+    assert asked == list(MODEL_CHAIN)
+    assert stub.calls[2]["url"].endswith(f"/{FLASH_MODEL}:generateContent")
+    assert "api.cloudflare.com" in stub.calls[5]["url"]
+    assert reply.model == CLOUDFLARE_MODEL
+    assert reply.provider == "cloudflare"
+    assert reply.attempts == 6
+    assert slept == [2.0, 4.0, 8.0, 8.0]

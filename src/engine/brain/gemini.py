@@ -6,6 +6,8 @@ answer shaped wrong is the model's own miss, not a broken request, so the next
 model may still get it right. A 400 or 403 stops the chain: replaying a bad
 request or a bad key against another model only spends quota for the same
 refusal. A retryable refusal waits a short exponential backoff (2s, then 4s).
+A read timeout or a reset connection arrives without a status; it is retryable too, so
+one slow model cannot end a run that the next model would have served.
 
 When every Google model is retryable-refused and Cloudflare credentials exist,
 the same prompt is sent once to Workers AI (`@cf/openai/gpt-oss-120b`) as a last
@@ -35,7 +37,13 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from engine.brain.reply import ScriptReply
-from engine.brain.transport import Transport, TransportError, UrllibTransport, redact_secrets
+from engine.brain.transport import (
+    Transport,
+    TransportError,
+    UrllibTransport,
+    is_retryable_error,
+    redact_secrets,
+)
 
 PRIMARY_MODEL = "gemma-4-31b-it"
 FALLBACK_MODEL = "gemma-4-26b-a4b-it"
@@ -51,8 +59,6 @@ THINKING_LEVELS = {
     LAST_MODEL: "medium",
     LITE_FLASH_MODEL: "low",
 }
-# Only these say "come back later"; a bad key or a malformed request never will.
-FALLBACK_STATUSES = frozenset({429, 500, 503})
 API_KEY_ENVS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_BACKOFF_SECONDS = 12.0
@@ -87,7 +93,7 @@ class GeminiClient:
         *,
         transport: Transport | None = None,
         environ: Mapping[str, str] | None = None,
-        timeout: float = 120.0,
+        timeout: float = 50.0,
         models: Sequence[str] = MODEL_CHAIN,
         backoff_seconds: float = DEFAULT_BACKOFF_SECONDS,
         retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
@@ -161,9 +167,9 @@ class GeminiClient:
                     timeout=self._timeout,
                     headers={"x-goog-api-key": key},
                 )
-            except TransportError as exc:
+            except (TransportError, TimeoutError, ConnectionError) as exc:
                 message = redact_secrets(f"Gemini {model} failed: {exc}", key)
-                if exc.status in FALLBACK_STATUSES:
+                if is_retryable_error(exc):
                     notes.append(message)
                     # A refused call consumed no token window; wait a short backoff instead.
                     self._last_call_at = None
@@ -234,7 +240,7 @@ class GeminiClient:
                 timeout=self._timeout,
                 headers={"Authorization": f"Bearer {token}"},
             )
-        except TransportError as exc:
+        except (TransportError, TimeoutError, ConnectionError) as exc:
             raise GeminiWriterError(
                 redact_secrets(f"Cloudflare {CLOUDFLARE_MODEL} failed: {exc}", key, token)
             ) from exc
