@@ -96,7 +96,7 @@ def test_render_produces_a_master_that_passes_the_gates(
     assert report.ok, report.failures
 
 
-def test_the_master_caps_the_bitrate_under_telegrams_upload_limit(
+def test_the_master_is_not_capped_for_a_telegram_upload(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, make_tone: Callable[..., pathlib.Path]
 ) -> None:
     request = SliceRequest(output_dir=tmp_path, duration_seconds=5.0)
