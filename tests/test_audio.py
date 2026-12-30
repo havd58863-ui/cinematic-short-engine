@@ -72,8 +72,11 @@ def test_gemini_writes_the_returned_audio(stub_transport, tmp_path: pathlib.Path
     assert stub.calls[0]["headers"] == {"x-goog-api-key": "env-only-key"}
     assert "key=" not in stub.calls[0]["url"]
     assert "env-only-key" not in stub.calls[0]["url"]
-    parts = stub.calls[0]["payload"]["contents"][0]["parts"]
-    assert profile["style"] in parts[0]["text"]
+    payload = stub.calls[0]["payload"]
+    # The narration is the only part; the style is a direction in its own field, because
+    # Gemini TTS reads whatever text it finds (live #20 heard the style itself).
+    assert payload["contents"][0]["parts"] == [{"text": request.text}]
+    assert payload["systemInstruction"]["parts"][0]["text"] == profile["style"]
 
 
 def test_gemini_uses_the_probe_order_when_no_model_is_locked(

@@ -91,6 +91,34 @@ def _decode_audio(encoded: str, source: str) -> bytes:
     return audio
 
 
+def gemini_payload(text: str, *, style: str | None, voice: str) -> dict[str, Any]:
+    """The request body: the narration alone in `contents`, a style hint in its own field.
+
+    Gemini TTS reads every part it is given, so a style pasted above the narration is
+    spoken on some turns: that is how words outside the script reached the audio. The
+    narration part therefore holds the narration and nothing else, and the style travels
+    in `systemInstruction`, which the model treats as direction rather than a line.
+    """
+    payload: dict[str, Any] = {
+        "contents": [{"parts": [{"text": text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}},
+        },
+    }
+    if style:
+        payload["systemInstruction"] = {"parts": [{"text": style}]}
+    return payload
+
+
+def _rejects_system_instruction(exc: TransportError) -> bool:
+    """A model that does not know the style field answers 400 naming it; the words still work."""
+    if getattr(exc, "status", None) != 400:
+        return False
+    lowered = str(exc).lower()
+    return "system" in lowered and "instruction" in lowered
+
+
 def _write(request: VoiceRequest, audio: bytes) -> int:
     request.output_path.parent.mkdir(parents=True, exist_ok=True)
     request.output_path.write_bytes(audio)
@@ -158,37 +186,47 @@ class GeminiTTSProvider:
                 "voices.yaml has no auditioned voice_name; the owner must approve a voice first"
             )
         notes: list[str] = []
+        style = str(profile.get("style") or "").strip() or None
         for attempt, chosen_model in enumerate(candidates, start=1):
-            payload = {
-                "contents": [{"parts": [{"text": f"{profile['style']}\n\n{request.text}"}]}],
-                "generationConfig": {
-                    "responseModalities": ["AUDIO"],
-                    "speechConfig": {
-                        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": str(voice)}}
-                    },
-                },
-            }
             # The key travels in the header, never the URL: a URL ends up in logs, alerts
             # and exception text, and this is exactly how live #16 printed the key.
             url = f"{GEMINI_ENDPOINT}/{chosen_model}:generateContent"
-            try:
-                response = self._transport.post_json(
-                    url,
-                    payload,
-                    timeout=self._timeout,
-                    headers={"x-goog-api-key": api_key},
-                )
-            except TransportError as exc:
+            response, failure = None, None
+            for channel in ([style, None] if style else [None]):
+                try:
+                    response = self._transport.post_json(
+                        url,
+                        gemini_payload(request.text, style=channel, voice=str(voice)),
+                        timeout=self._timeout,
+                        headers={"x-goog-api-key": api_key},
+                    )
+                except TransportError as exc:
+                    failure = exc
+                    if channel is not None and _rejects_system_instruction(exc):
+                        notes.append(
+                            redact_secrets(
+                                f"{chosen_model} refused the style field; the narration went alone",
+                                api_key,
+                            )
+                        )
+                        style = None
+                        continue
+                    break
+                failure = None
+                break
+            if response is None:
+                if failure is None:
+                    raise VoiceError(f"Gemini TTS sent no request to {chosen_model}")
                 message = redact_secrets(
-                    f"Gemini TTS request failed on {chosen_model}: {exc}", api_key
+                    f"Gemini TTS request failed on {chosen_model}: {failure}", api_key
                 )
-                if attempt < len(candidates) and is_retryable_error(exc):
+                if attempt < len(candidates) and is_retryable_error(failure):
                     notes.append(message)
                     self._sleep(self._retry_delay(attempt))
                     continue
                 if notes:
-                    raise VoiceError(redact_secrets("; ".join([*notes, message]), api_key)) from exc
-                raise VoiceError(message) from exc
+                    raise VoiceError(redact_secrets("; ".join([*notes, message]), api_key)) from failure
+                raise VoiceError(message) from failure
             audio = _decode_audio(_inline_audio(response), "Gemini TTS")
             return SynthesisResult(
                 account=request.account,

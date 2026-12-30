@@ -39,6 +39,7 @@ from engine.audio.providers import SynthesisResult, VoiceError, VoiceRequest, Vo
 from engine.audio.sfx import SFX_RECORD, plan_sfx
 from engine.brain.gemini import API_KEY_ENVS, GeminiClient, GeminiWriterError
 from engine.brain.ollama import OllamaClient, OllamaError
+from engine.brain.spoken import SpokenTextError, spoken_text
 from engine.brain.stub import PreparedScriptClient, StubScriptClient
 from engine.brain.writing import ScriptWriter, WritingFailed, script_text
 from engine.config import load_default_brief
@@ -64,7 +65,6 @@ from engine.orchestrator.timing import (
     estimate_seconds,
     publish_cut,
     publish_seconds,
-    sanitize,
     test_clip,
 )
 from engine.preflight import PreflightError, check_live_secrets
@@ -294,8 +294,11 @@ def _stage_script(ctx: PipelineContext) -> StageOutcome:
 
 
 def _spoken_text(script: Mapping[str, Any], account: AccountId) -> str:
-    spoken = load_script_constraints(account).spoken_fields
-    return " ".join(sanitize(script.get(field, ""), limit=2000) for field in spoken).strip()
+    """The narration handed to the voice: spoken fields only, no labels or directions."""
+    try:
+        return spoken_text(script, account)
+    except SpokenTextError as exc:
+        raise PipelineError(str(exc)) from exc
 
 
 def _write_direction(ctx: PipelineContext, total: float) -> tuple[list[str], int, int]:
