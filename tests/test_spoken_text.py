@@ -161,10 +161,12 @@ def test_the_gemini_payload_speaks_the_narration_alone(
     provider.synthesize(request, profile)
 
     payload = stub.calls[0]["payload"]
+    part = payload["contents"][0]["parts"][0]
     assert _narration(payload) == SPOKEN[account]
-    assert payload["contents"][0]["parts"] == [{"text": SPOKEN[account]}]
-    # The style is a direction, not a line: it travels in its own field.
-    assert payload["systemInstruction"]["parts"][0]["text"] == profile["style"]
+    assert part["text"] == SPOKEN[account]
+    # 3.8 TTS rejects developer instructions: the style travels as part metadata.
+    assert part["speech_metadata"] == {"style": profile["style"]}
+    assert "systemInstruction" not in payload
     assert profile["style"] not in _narration(payload)
     for token in FORBIDDEN:
         assert token not in _narration(payload)
@@ -184,10 +186,12 @@ def test_a_link_keeps_its_words_and_loses_its_url() -> None:
     assert clean_spoken("See [the study](https://example.test/x) now.") == "See the study now."
 
 
-def test_a_model_that_refuses_the_style_field_still_speaks_the_text(
+def test_a_model_that_refuses_the_developer_instruction_still_speaks_the_text(
     stub_transport, tmp_path: pathlib.Path
 ) -> None:
-    refused = TransportError("HTTP 400: system instruction is not supported", status=400)
+    refused = TransportError(
+        "HTTP 400: Developer instruction is not enabled for this model", status=400
+    )
     stub = stub_transport([refused, _reply()])
     provider = GeminiTTSProvider(
         load_voices_config(), transport=stub, environ={"GEMINI_API_KEY": "env-only-key"}
@@ -199,6 +203,8 @@ def test_a_model_that_refuses_the_style_field_still_speaks_the_text(
 
     result = provider.synthesize(request, profile)
 
-    assert _narration(stub.calls[1]["payload"]) == "You wait for certainty."
-    assert "systemInstruction" not in stub.calls[1]["payload"]
+    second = stub.calls[1]["payload"]
+    assert _narration(second) == "You wait for certainty."
+    assert "systemInstruction" not in second
+    assert "speech_metadata" not in second["contents"][0]["parts"][0]
     assert result.fallback_reason and "style field" in result.fallback_reason
