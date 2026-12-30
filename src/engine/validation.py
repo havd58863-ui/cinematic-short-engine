@@ -83,6 +83,7 @@ class FailureCode(StrEnum):
     EMPTY_FIELD = "EMPTY_FIELD"
     WORDS_BELOW_MIN = "WORDS_BELOW_MIN"
     WORDS_ABOVE_MAX = "WORDS_ABOVE_MAX"
+    LENGTH_OUT_OF_SAFETY = "LENGTH_OUT_OF_SAFETY"
     BEAT_BELOW_MIN = "BEAT_BELOW_MIN"
     BEAT_ABOVE_MAX = "BEAT_ABOVE_MAX"
     HOOK_TOO_LONG = "HOOK_TOO_LONG"
@@ -94,6 +95,16 @@ class FailureCode(StrEnum):
     LANGUAGE_MISMATCH = "LANGUAGE_MISMATCH"
     EDITS_TOO_FEW = "EDITS_TOO_FEW"
     EDIT_WHY_MISSING = "EDIT_WHY_MISSING"
+
+
+SOFT_LENGTH_CODES = frozenset(
+    {
+        FailureCode.WORDS_BELOW_MIN,
+        FailureCode.WORDS_ABOVE_MAX,
+        FailureCode.BEAT_BELOW_MIN,
+        FailureCode.BEAT_ABOVE_MAX,
+    }
+)
 
 
 class ValidationIssue(StrictModel):
@@ -114,6 +125,7 @@ class ScriptConstraints(StrictModel):
     spoken_fields: list[str] = Field(min_length=1)
     required_fields: list[str] = Field(min_length=1)
     total_words: tuple[int, int]
+    hard_total_words: tuple[int, int] = (80, 290)
     beat_budgets: dict[str, BeatBudget] = Field(default_factory=dict)
     hook_field: str | None = None
     hook_max_words: int | None = Field(default=None, gt=0)
@@ -330,6 +342,18 @@ def validate_script(
                    "The script is too long; cut redundancy, keep every beat's unique job.")
         )
 
+    hard_lo, hard_hi = spec.hard_total_words
+    if total < hard_lo or total > hard_hi:
+        issues.append(
+            _issue(
+                FailureCode.LENGTH_OUT_OF_SAFETY,
+                None,
+                f"{hard_lo}-{hard_hi} hard safety words",
+                f"{total} words",
+                "This length is outside the hard safety range; the run cannot accept this draft.",
+            )
+        )
+
     if spec.hook_field and spec.hook_max_words:
         hook_words = words(spoken_texts.get(spec.hook_field, ""))
         metrics["hook_words"] = hook_words
@@ -506,12 +530,26 @@ def load_script_constraints(
     shared = constraints.get("shared") or {}
     if not isinstance(shared, Mapping):
         raise ConfigError("writing_gate.yaml constraints.shared must be a mapping")
+    low, high = int(total[0]), int(total[1])
+    if low > high:
+        raise ConfigError(f"writing_gate.yaml total_words for {account.value} must be [min, max]")
+    hard = shared.get("hard_total_words", [80, 290])
+    if not isinstance(hard, list) or len(hard) != 2:
+        raise ConfigError("writing_gate.yaml must declare shared.hard_total_words [min, max]")
+    hard_low, hard_high = int(hard[0]), int(hard[1])
+    if hard_low > hard_high:
+        raise ConfigError("writing_gate.yaml shared.hard_total_words must be [min, max]")
+    if hard_low > low or hard_high < high:
+        raise ConfigError(
+            f"writing_gate.yaml hard_total_words must contain total_words for {account.value}"
+        )
 
     return ScriptConstraints(
         account=account,
         spoken_fields=[str(field) for field in spoken],
         required_fields=[str(field) for field in required_map[task_type]],
-        total_words=(int(total[0]), int(total[1])),
+        total_words=(low, high),
+        hard_total_words=(hard_low, hard_high),
         beat_budgets={
             str(field): BeatBudget(min_words=int(bounds[0]), max_words=int(bounds[1]))
             for field, bounds in budgets.items()

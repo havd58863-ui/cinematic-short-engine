@@ -275,13 +275,19 @@ def _stage_script(ctx: PipelineContext) -> StageOutcome:
             else ""
         )
         return _failed(stage, f"writing failed: {exc}{hint}")
-    _write_json(ctx.output / SCRIPT_NAME, draft.script)
+    script = {key: value for key, value in draft.script.items() if key != "length_warnings"}
+    if draft.length_warnings:
+        script["length_warnings"] = list(draft.length_warnings)
+    _write_json(ctx.output / SCRIPT_NAME, script)
     metrics = {
         "attempts": draft.attempts,
         "script_words": len(script_text(draft.script).split()),
         "seconds": draft.elapsed_seconds,
         **_writer_metrics(ctx),
     }
+    if draft.length_warnings:
+        metrics["length_warnings"] = " | ".join(draft.length_warnings)
+        metrics["length_warning_count"] = len(draft.length_warnings)
     return StageOutcome(
         result=StageResult(
             stage=stage,
