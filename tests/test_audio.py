@@ -67,7 +67,11 @@ def test_gemini_writes_the_returned_audio(stub_transport, tmp_path: pathlib.Path
     assert result.bytes_written == len(AUDIO_BYTES)
     assert request.output_path.read_bytes() == AUDIO_BYTES
     assert "gemini-3.8-flash-tts:generateContent" in stub.calls[0]["url"]
-    assert "key=env-only-key" in stub.calls[0]["url"]
+    # The key travels in the header: a URL reaches logs, alerts and exception text, which
+    # is exactly how live #16 printed the key.
+    assert stub.calls[0]["headers"] == {"x-goog-api-key": "env-only-key"}
+    assert "key=" not in stub.calls[0]["url"]
+    assert "env-only-key" not in stub.calls[0]["url"]
     parts = stub.calls[0]["payload"]["contents"][0]["parts"]
     assert profile["style"] in parts[0]["text"]
 
@@ -171,6 +175,37 @@ def test_the_probe_order_drops_the_retired_model_and_falls_to_lite() -> None:
     assert "gemini-3.1-flash-tts-preview" not in order
 
 
+def test_a_failed_tts_request_never_puts_the_key_in_its_message(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    leaked_url = (
+        "POST https://generativelanguage.googleapis.com/v1beta/models/"
+        "gemini-3.8-flash-tts:generateContent?key=env-only-key failed: HTTP 401"
+    )
+    stub = stub_transport(
+        [
+            TransportError(
+                leaked_url,
+                status=401,
+                body='{"error": {"message": "API key not valid: env-only-key"}}',
+            )
+        ]
+    )
+    provider = GeminiTTSProvider(
+        load_voices_config(), transport=stub, environ={"GEMINI_API_KEY": "env-only-key"}
+    )
+
+    with pytest.raises(VoiceError) as caught:
+        provider.synthesize(
+            _request(tmp_path), _profile(voice_name="Charon", model="gemini-3.8-flash-tts")
+        )
+
+    message = str(caught.value)
+    assert "env-only-key" not in message
+    assert "key=***" in message
+    assert "401" in message
+
+
 def test_gemini_falls_to_the_lite_model_when_the_first_is_over_quota(
     stub_transport, tmp_path: pathlib.Path
 ) -> None:
@@ -187,6 +222,55 @@ def test_gemini_falls_to_the_lite_model_when_the_first_is_over_quota(
     assert "gemini-3.8-flash-tts:generateContent" in stub.calls[0]["url"]
     assert "gemini-3.8-flash-lite-tts:generateContent" in stub.calls[1]["url"]
     assert _request(tmp_path).output_path.read_bytes() == AUDIO_BYTES
+
+
+@pytest.mark.parametrize("status", [500, 503])
+def test_gemini_falls_to_the_lite_model_on_a_server_error(
+    stub_transport, tmp_path: pathlib.Path, status: int
+) -> None:
+    sleeps: list[float] = []
+    stub = stub_transport(
+        [
+            TransportError(f"HTTP {status} UNAVAILABLE", status=status, body='{"error": "unavailable"}'),
+            _gemini_reply(),
+        ]
+    )
+    provider = GeminiTTSProvider(
+        load_voices_config(),
+        transport=stub,
+        environ={"GEMINI_API_KEY": "k"},
+        backoff_seconds=0.5,
+        sleep=sleeps.append,
+    )
+
+    result = provider.synthesize(
+        _request(tmp_path), _profile(voice_name="Charon", model="gemini-3.8-flash-tts")
+    )
+
+    assert result.model == "gemini-3.8-flash-lite-tts"
+    assert result.attempts == 2
+    assert str(status) in (result.fallback_reason or "")
+    assert sleeps and sleeps[0] > 0
+    assert "gemini-3.8-flash-tts:generateContent" in stub.calls[0]["url"]
+    assert "gemini-3.8-flash-lite-tts:generateContent" in stub.calls[1]["url"]
+
+
+def test_a_bad_request_stops_without_trying_the_lite_model(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    sleeps: list[float] = []
+    stub = stub_transport([TransportError("HTTP 400 INVALID_ARGUMENT", status=400)])
+    provider = GeminiTTSProvider(
+        load_voices_config(), transport=stub, environ={"GEMINI_API_KEY": "k"}, sleep=sleeps.append
+    )
+
+    with pytest.raises(VoiceError, match="400"):
+        provider.synthesize(
+            _request(tmp_path), _profile(voice_name="Charon", model="gemini-3.8-flash-tts")
+        )
+
+    assert len(stub.calls) == 1
+    assert sleeps == []
 
 
 def test_gemini_does_not_switch_models_on_a_credential_error(

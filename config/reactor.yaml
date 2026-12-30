@@ -25,6 +25,11 @@ video:
   capacity_fallback:
     from: reactor/helios
     to: reactor/longlive-v2
+    # Character identity is the product on the storytelling account: switching to the
+    # no-reference model re-invents the face between shots, so that account stops instead
+    # of switching. Psychology keeps the switch, where a lost shot costs more than a
+    # slightly different face.
+    locked_accounts: [account_02_storytelling]
     # The refusal must carry one of these phrases; a plain 429 retries first, and a
     # 402/401/403/quota answer never reaches this policy.
     phrases: ["no available capacity", "no capacity available"]

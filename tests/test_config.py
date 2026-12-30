@@ -231,6 +231,16 @@ def test_reactor_refuses_a_default_off_the_cheapest_tier(config_copy: pathlib.Pa
         load_reactor_config(_edit_reactor(config_copy, mutate))
 
 
+def test_reactor_refuses_a_locked_account_that_does_not_exist(
+    config_copy: pathlib.Path,
+) -> None:
+    def mutate(document: dict) -> None:
+        document["video"]["capacity_fallback"]["locked_accounts"] = ["account_09_unknown"]
+
+    with pytest.raises(ConfigError, match="unknown account"):
+        load_reactor_config(_edit_reactor(config_copy, mutate))
+
+
 def test_reactor_refuses_a_multi_session_token(config_copy: pathlib.Path) -> None:
     def mutate(document: dict) -> None:
         document["session"]["max_sessions_per_token"] = 5

@@ -23,9 +23,11 @@ API = "https://api.reactor.inc"
 PROMPT = "A phone glowing face-up in an empty room at night."
 
 
-def _request(tmp_path: pathlib.Path, *, references=(), seconds: float = 2.0) -> ShotRequest:
+def _request(
+    tmp_path: pathlib.Path, *, references=(), seconds: float = 2.0, account=AccountId.PSYCHOLOGY
+) -> ShotRequest:
     return ShotRequest(
-        account=AccountId.PSYCHOLOGY,
+        account=account,
         shot_id="shot_01",
         prompt=PROMPT,
         duration_seconds=seconds,
@@ -709,6 +711,27 @@ def test_an_exhausted_quota_never_switches_models(stub_transport, tmp_path: path
     assert [call["url"] for call in stub.calls].count(f"{API}/sessions") == 3
 
 
+def test_a_storytelling_shot_stops_instead_of_losing_its_references(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    reference = tmp_path / "character.png"
+    reference.write_bytes(b"fake png")
+    stub = stub_transport(
+        [{"jwt": "jwt-1"}, _capacity_failure(), _capacity_failure(), _capacity_failure()]
+    )
+    provider = _provider(stub, sleep=lambda _seconds: None)
+
+    with pytest.raises(ShotError, match="reference images"):
+        provider.generate(
+            _request(tmp_path, references=[reference], account=AccountId.STORYTELLING)
+        )
+
+    # Three capacity attempts on the reference model, then stop: never the no-reference one.
+    session_calls = [call for call in stub.calls if call["url"] == f"{API}/sessions"]
+    assert len(session_calls) == 3
+    assert {call["payload"]["model"]["name"] for call in session_calls} == {"reactor/helios"}
+
+
 def test_the_fallback_never_costs_more_than_the_approved_rate(
     stub_transport, tmp_path: pathlib.Path
 ) -> None:
@@ -729,6 +752,7 @@ def test_every_model_in_the_policy_costs_the_same_approved_rate(stub_transport) 
         "from": "reactor/helios",
         "to": "reactor/longlive-v2",
         "phrases": ["no available capacity", "no capacity available"],
+        "locked_accounts": [AccountId.STORYTELLING.value],
         "max_cost_per_minute_usd": 0.102,
     }
     assert {entry["cost_per_minute_usd"] for entry in config["models"].values()} == {0.102}
