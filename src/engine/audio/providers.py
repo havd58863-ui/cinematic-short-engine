@@ -67,32 +67,54 @@ def _decode_audio(encoded: str, source: str) -> bytes:
     return audio
 
 
-def gemini_payload(text: str, *, style: str | None, voice: str) -> dict[str, Any]:
-    """The request body: the narration alone in `contents`, a style hint in its own field.
+def _uses_speech_metadata(model: str | None) -> bool:
+    """3.x TTS models reject developer instructions; 3.8 takes the style as part metadata."""
+    return model is not None and model.startswith("gemini-3.") and model.endswith("-tts")
 
-    Gemini TTS reads every part it is given, so a style pasted above the narration is
-    spoken on some turns: that is how words outside the script reached the audio. The
-    narration part therefore holds the narration and nothing else, and the style travels
-    in `systemInstruction`, which the model treats as direction rather than a line.
+
+def gemini_payload(
+    text: str, *, style: str | None, voice: str, model: str | None = None
+) -> dict[str, Any]:
+    """The request body: the narration alone in `text`, the style in its own field.
+
+    Gemini TTS reads every text part it is given, so a style pasted above the narration is
+    spoken on some turns: that is how words outside the script reached the audio. 3.x TTS
+    models also refuse `systemInstruction` ("Developer instruction is not enabled for this
+    model"), so their style travels in the part's `speech_metadata`; older models keep
+    `systemInstruction`.
     """
+    part: dict[str, Any] = {"text": text}
     payload: dict[str, Any] = {
-        "contents": [{"parts": [{"text": text}]}],
+        "contents": [{"parts": [part]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}},
         },
     }
     if style:
-        payload["systemInstruction"] = {"parts": [{"text": style}]}
+        if _uses_speech_metadata(model):
+            part["speech_metadata"] = {"style": style}
+        else:
+            payload["systemInstruction"] = {"parts": [{"text": style}]}
     return payload
 
 
-def _rejects_system_instruction(exc: TransportError) -> bool:
-    """A model that does not know the style field answers 400 naming it; the words still work."""
+_STYLE_FIELD_MARKERS = (
+    "developer instruction",
+    "system instruction",
+    "system_instruction",
+    "systeminstruction",
+    "speech_metadata",
+    "speech metadata",
+)
+
+
+def _rejects_style_field(exc: TransportError) -> bool:
+    """A 400 naming the style field means the narration is still valid without it."""
     if getattr(exc, "status", None) != 400:
         return False
     lowered = str(exc).lower()
-    return "system" in lowered and "instruction" in lowered
+    return any(marker in lowered for marker in _STYLE_FIELD_MARKERS)
 
 
 def _write(request: VoiceRequest, audio: bytes) -> int:
@@ -172,16 +194,19 @@ class GeminiTTSProvider:
                 try:
                     response = self._transport.post_json(
                         url,
-                        gemini_payload(request.text, style=channel, voice=str(voice)),
+                        gemini_payload(
+                            request.text, style=channel, voice=str(voice), model=chosen_model
+                        ),
                         timeout=self._timeout,
                         headers={"x-goog-api-key": api_key},
                     )
                 except TransportError as exc:
                     failure = exc
-                    if channel is not None and _rejects_system_instruction(exc):
+                    if channel is not None and _rejects_style_field(exc):
                         notes.append(
                             redact_secrets(
-                                f"{chosen_model} refused the style field; the narration went alone",
+                                f"{chosen_model} refused the style field ({exc}); "
+                                "the narration went alone",
                                 api_key,
                             )
                         )

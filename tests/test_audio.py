@@ -73,10 +73,12 @@ def test_gemini_writes_the_returned_audio(stub_transport, tmp_path: pathlib.Path
     assert "key=" not in stub.calls[0]["url"]
     assert "env-only-key" not in stub.calls[0]["url"]
     payload = stub.calls[0]["payload"]
-    # The narration is the only part; the style is a direction in its own field, because
-    # Gemini TTS reads whatever text it finds (live #20 heard the style itself).
-    assert payload["contents"][0]["parts"] == [{"text": request.text}]
-    assert payload["systemInstruction"]["parts"][0]["text"] == profile["style"]
+    # The narration is the only text; the style rides in part metadata because 3.8 TTS
+    # rejects developer instructions and reads any text it finds (live #20 heard it).
+    part = payload["contents"][0]["parts"][0]
+    assert part["text"] == request.text
+    assert part["speech_metadata"] == {"style": profile["style"]}
+    assert "systemInstruction" not in payload
 
 
 def test_gemini_uses_the_probe_order_when_no_model_is_locked(
@@ -274,6 +276,42 @@ def test_a_bad_request_stops_without_trying_the_lite_model(
 
     assert len(stub.calls) == 1
     assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Developer instruction is not enabled for this model",
+        "speech_metadata is not supported by this model",
+    ],
+)
+def test_gemini_retries_the_narration_alone_when_the_style_field_is_refused(
+    stub_transport, tmp_path: pathlib.Path, message: str
+) -> None:
+    stub = stub_transport(
+        [TransportError(f"HTTP 400 INVALID_ARGUMENT: {message}", status=400), _gemini_reply()]
+    )
+    provider = GeminiTTSProvider(
+        load_voices_config(), transport=stub, environ={"GEMINI_API_KEY": "k"}
+    )
+    request = _request(tmp_path)
+
+    result = provider.synthesize(
+        request, _profile(voice_name="Charon", model="gemini-3.8-flash-tts")
+    )
+
+    assert result.model == "gemini-3.8-flash-tts"
+    assert result.attempts == 1
+    first = stub.calls[0]["payload"]
+    assert "systemInstruction" not in first
+    assert first["contents"][0]["parts"][0]["speech_metadata"] == {
+        "style": _profile()["style"]
+    }
+    second = stub.calls[1]["payload"]
+    assert second["contents"][0]["parts"][0] == {"text": request.text}
+    assert "systemInstruction" not in second
+    assert result.fallback_reason and "style field" in result.fallback_reason
+    assert message in result.fallback_reason
 
 
 def test_gemini_does_not_switch_models_on_a_credential_error(
