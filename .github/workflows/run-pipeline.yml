@@ -113,6 +113,10 @@ jobs:
               ;;
             *) echo "::error::script_mode must be stub, gemini, ollama or file"; exit 1 ;;
           esac
+          if [ "$INPUT_MODE" = "live" ] && [ "$INPUT_SCRIPT_MODE" = "stub" ]; then
+            echo "::error::mode=live with script_mode=stub would spend real credit on a synthetic script; choose script_mode=gemini or file"
+            exit 1
+          fi
           echo "RUN_ID=$run_id" >> "$GITHUB_ENV"
           echo "RUN_DIR=runs/$run_id" >> "$GITHUB_ENV"
           echo "SCRIPT_MODE=$INPUT_SCRIPT_MODE" >> "$GITHUB_ENV"

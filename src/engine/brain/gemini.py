@@ -5,7 +5,11 @@ order, moving on for 429/500/503 and for a reply that is not a JSON object: an
 answer shaped wrong is the model's own miss, not a broken request, so the next
 model may still get it right. A 400 or 403 stops the chain: replaying a bad
 request or a bad key against another model only spends quota for the same
-refusal.
+refusal. A retryable refusal waits a short exponential backoff (2s, then 4s).
+
+When every Google model is retryable-refused and Cloudflare credentials exist,
+the same prompt is sent once to Workers AI (`@cf/openai/gpt-oss-120b`) as a last
+resort; that reply still faces the same script contract and account-leak gates.
 
 Gemma 4 answers a JSON-format request with `[{...}]` now and then, so a
 single-element array of one object is unwrapped before the contract ever sees
@@ -31,27 +35,38 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from engine.brain.reply import ScriptReply
-from engine.brain.transport import Transport, TransportError, UrllibTransport
+from engine.brain.transport import Transport, TransportError, UrllibTransport, redact_secrets
 
 PRIMARY_MODEL = "gemma-4-31b-it"
 FALLBACK_MODEL = "gemma-4-26b-a4b-it"
 FLASH_MODEL = "gemini-3.8-flash"
 LAST_MODEL = "gemini-3.6-flash"
-MODEL_CHAIN = (PRIMARY_MODEL, FALLBACK_MODEL, FLASH_MODEL, LAST_MODEL)
+LITE_FLASH_MODEL = "gemini-3.5-flash-lite"
+MODEL_CHAIN = (PRIMARY_MODEL, FALLBACK_MODEL, FLASH_MODEL, LAST_MODEL, LITE_FLASH_MODEL)
 # A level the model does not support is a 400, which would end the chain there.
 THINKING_LEVELS = {
     PRIMARY_MODEL: "minimal",
     FALLBACK_MODEL: "minimal",
     FLASH_MODEL: "low",
     LAST_MODEL: "medium",
+    LITE_FLASH_MODEL: "low",
 }
 # Only these say "come back later"; a bad key or a malformed request never will.
 FALLBACK_STATUSES = frozenset({429, 500, 503})
 API_KEY_ENVS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_BACKOFF_SECONDS = 12.0
+# A retryable refusal is answered with a short wait, not the full token window.
+DEFAULT_RETRY_BACKOFF_SECONDS = 2.0
+DEFAULT_RETRY_BACKOFF_CAP = 8.0
 TEMPERATURE = 0.7
 SHAPE_INSTRUCTION = "Return a single JSON object {...}, never a JSON array [...]."
+
+# The last resort when every Google model is momentarily out: a different provider.
+CLOUDFLARE_MODEL = "@cf/openai/gpt-oss-120b"
+CLOUDFLARE_ENDPOINT = "https://api.cloudflare.com/client/v4/accounts"
+CLOUDFLARE_ACCOUNT_ENV = "CLOUDFLARE_ACCOUNT_ID"
+CLOUDFLARE_TOKEN_ENV = "CLOUDFLARE_API_TOKEN"
 
 
 class GeminiWriterError(RuntimeError):
@@ -75,6 +90,8 @@ class GeminiClient:
         timeout: float = 120.0,
         models: Sequence[str] = MODEL_CHAIN,
         backoff_seconds: float = DEFAULT_BACKOFF_SECONDS,
+        retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
+        retry_backoff_cap: float = DEFAULT_RETRY_BACKOFF_CAP,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -85,6 +102,8 @@ class GeminiClient:
         self._timeout = timeout
         self._models = tuple(models)
         self._backoff = backoff_seconds
+        self._retry_backoff = retry_backoff_seconds
+        self._retry_backoff_cap = retry_backoff_cap
         self._sleep = sleep
         self._clock = clock
         self._last_call_at: float | None = None
@@ -118,6 +137,7 @@ class GeminiClient:
             raise GeminiWriterError("Refusing to send an empty prompt")
         key = self.api_key()
         notes: list[str] = []
+        retryable_only = True
         for index, model in enumerate(self._models, start=1):
             self._respect_the_window()
             payload = {
@@ -142,32 +162,49 @@ class GeminiClient:
                     headers={"x-goog-api-key": key},
                 )
             except TransportError as exc:
-                message = f"Gemini {model} failed: {exc}"
-                if exc.status in FALLBACK_STATUSES and index < len(self._models):
+                message = redact_secrets(f"Gemini {model} failed: {exc}", key)
+                if exc.status in FALLBACK_STATUSES:
                     notes.append(message)
-                    continue
-                raise GeminiWriterError("; ".join([*notes, message])) from exc
+                    # A refused call consumed no token window; wait a short backoff instead.
+                    self._last_call_at = None
+                    if index < len(self._models):
+                        self._sleep(self._retry_delay(index))
+                        continue
+                    break
+                raise GeminiWriterError(redact_secrets("; ".join([*notes, message]), key)) from exc
             try:
                 answer = _json_object(response, model)
             except UnusableReply as exc:
+                retryable_only = False
                 message = str(exc)
+                notes.append(message)
                 if index < len(self._models):
-                    notes.append(message)
                     continue
-                raise GeminiWriterError("; ".join([*notes, message])) from exc
+                raise GeminiWriterError(redact_secrets("; ".join(notes), key)) from exc
             reply = ScriptReply(
                 model=model,
                 payload=answer,
                 attempts=index,
                 fallback_reason="; ".join(notes) or None,
+                provider="gemini",
             )
             self._answered = {
                 "answered_model": reply.model,
+                "provider": reply.provider,
                 "api_attempts": reply.attempts,
                 "fallback_reason": reply.fallback_reason,
             }
             return reply
-        raise GeminiWriterError("; ".join(notes) or "the Gemini writer had no model to try")
+        if retryable_only and self._cloudflare_credentials() is not None:
+            return self._cloudflare_reply(prompt, notes, key)
+        raise GeminiWriterError(
+            redact_secrets("; ".join(notes) or "the Gemini writer had no model to try", key)
+        )
+
+    def _retry_delay(self, index: int) -> float:
+        if self._retry_backoff <= 0:
+            return 0.0
+        return min(self._retry_backoff * (2 ** (index - 1)), self._retry_backoff_cap)
 
     def _respect_the_window(self) -> None:
         """Wait out the remainder of the backoff since the previous call, if any."""
@@ -176,6 +213,49 @@ class GeminiClient:
         remaining = self._backoff - (self._clock() - self._last_call_at)
         if remaining > 0:
             self._sleep(remaining)
+
+    def _cloudflare_credentials(self) -> tuple[str, str] | None:
+        account = str(self._env.get(CLOUDFLARE_ACCOUNT_ENV) or "").strip()
+        token = str(self._env.get(CLOUDFLARE_TOKEN_ENV) or "").strip()
+        return (account, token) if account and token else None
+
+    def _cloudflare_reply(self, prompt: str, notes: list[str], key: str) -> ScriptReply:
+        account, token = self._cloudflare_credentials() or ("", "")
+        payload = {
+            "model": CLOUDFLARE_MODEL,
+            "messages": [{"role": "user", "content": f"{prompt}\n\n{SHAPE_INSTRUCTION}"}],
+            "temperature": TEMPERATURE,
+        }
+        self._last_call_at = self._clock()
+        try:
+            response = self._transport.post_json(
+                f"{CLOUDFLARE_ENDPOINT}/{account}/ai/v1/chat/completions",
+                payload,
+                timeout=self._timeout,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        except TransportError as exc:
+            raise GeminiWriterError(
+                redact_secrets(f"Cloudflare {CLOUDFLARE_MODEL} failed: {exc}", key, token)
+            ) from exc
+        try:
+            answer = _object_from_text(_cloudflare_text(response), CLOUDFLARE_MODEL)
+        except UnusableReply as exc:
+            raise GeminiWriterError(redact_secrets(str(exc), key, token)) from exc
+        reply = ScriptReply(
+            model=CLOUDFLARE_MODEL,
+            payload=answer,
+            attempts=len(self._models) + 1,
+            fallback_reason="; ".join(notes) or None,
+            provider="cloudflare",
+        )
+        self._answered = {
+            "answered_model": reply.model,
+            "provider": reply.provider,
+            "api_attempts": reply.attempts,
+            "fallback_reason": reply.fallback_reason,
+        }
+        return reply
 
 
 def _answer_text(response: Mapping[str, Any]) -> str:
@@ -211,15 +291,35 @@ def _shape(value: Any) -> str:
     return f"a JSON {type(value).__name__}"
 
 
-def _json_object(response: Mapping[str, Any], model: str) -> dict[str, Any]:
+def _object_from_text(text: str, model: str) -> dict[str, Any]:
     """One script object; a single-element array is unwrapped, anything else is a miss."""
-    text = _unfenced(_answer_text(response))
+    unfenced = _unfenced(text)
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(unfenced)
     except json.JSONDecodeError as exc:
-        raise UnusableReply(f"{model} did not return JSON: {text[:200]!r}") from exc
+        raise UnusableReply(f"{model} did not return JSON: {unfenced[:200]!r}") from exc
     if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
         return dict(parsed[0])
     if isinstance(parsed, dict):
         return parsed
     raise UnusableReply(f"{model} returned {_shape(parsed)}, expected a JSON object")
+
+
+def _json_object(response: Mapping[str, Any], model: str) -> dict[str, Any]:
+    return _object_from_text(_answer_text(response), model)
+
+
+def _cloudflare_text(response: Mapping[str, Any]) -> str:
+    """Read an OpenAI-compatible chat completion; also accept a bare `response` string."""
+    choices = response.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
+        message = choices[0].get("message")
+        content = message.get("content") if isinstance(message, Mapping) else None
+        if isinstance(content, str) and content.strip():
+            return content
+        if isinstance(content, Mapping):
+            return json.dumps(content)
+    text = response.get("response")
+    if isinstance(text, str) and text.strip():
+        return text
+    raise UnusableReply("Cloudflare returned no text for a JSON-format request")

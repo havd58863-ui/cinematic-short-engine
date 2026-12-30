@@ -114,10 +114,10 @@ def test_the_master_caps_the_bitrate_under_telegrams_upload_limit(
     render_edl(edl, cues, audio, output, preset="ultrafast")
 
     command = commands[-1]
-    assert command.count("-maxrate") == 1
-    assert command.count("-bufsize") == 1
-    assert command[command.index("-maxrate") + 1] == "3500k"
-    assert command[command.index("-bufsize") + 1] == "7000k"
+    # The Telegram 50 MB cap is gone: the master is downloaded from the Artifact.
+    assert "-maxrate" not in command
+    assert "-bufsize" not in command
+    assert command[command.index("-crf") + 1] == "20"
 
 
 def _element(

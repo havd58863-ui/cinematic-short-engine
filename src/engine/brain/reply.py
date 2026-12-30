@@ -15,3 +15,5 @@ class ScriptReply(StrictModel):
     attempts: int = Field(ge=1)
     # Why the first choice did not answer, when a provider moved down its list.
     fallback_reason: str | None = None
+    # Which provider actually answered, so provenance never guesses from the model name.
+    provider: str = "unknown"

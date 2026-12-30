@@ -707,6 +707,7 @@ def _stage_approval(ctx: PipelineContext) -> StageOutcome:
         )
 
     quality = _read_json(ctx.output / QUALITY_NAME)
+    video = ctx.output / VIDEO_NAME
     request = ApprovalRequest(
         run_id=ctx.request.run_id,
         account=ctx.request.account,
@@ -714,11 +715,13 @@ def _stage_approval(ctx: PipelineContext) -> StageOutcome:
             f"{ctx.request.account.value}: {_timeline_seconds(ctx):.0f}s vertical master "
             f"ready for approval"
         ),
-        video_path=ctx.output / VIDEO_NAME,
+        video_path=video,
         quality={
             "ok": bool(quality.get("ok")),
             "checks": len(quality.get("checks", [])),
         },
+        duration_seconds=_mastered_seconds(ctx),
+        size_bytes=video.stat().st_size if video.is_file() else None,
     )
     try:
         event = ctx.approvals.request(request, timeout=ctx.approval_timeout)
@@ -868,6 +871,11 @@ def run_pipeline(
     approval_timeout: float = 900.0,
 ) -> dict[str, Any]:
     """Preflight a live run, take the run lock, then run every stage."""
+    if not request.offline and request.script_mode == "stub":
+        raise PipelineError(
+            "a live run cannot use --script-mode stub: the stub writes filler words and every "
+            "later stage would spend real credit on them; choose --script-mode gemini or file"
+        )
     if not request.offline:
         _live_preflight(request)
     try:
