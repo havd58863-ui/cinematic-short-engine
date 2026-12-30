@@ -271,6 +271,23 @@ def test_a_live_probe_reports_the_fallback_model(
     assert "429" in sample["fallback_reason"]
 
 
+def test_a_live_probe_treats_a_read_timeout_as_retryable(
+    stub_transport, tmp_path: pathlib.Path
+) -> None:
+    stub = stub_transport([TransportError("The read operation timed out"), _gemini_reply()])
+
+    report = run_probe(
+        VoiceProbeRequest(live=True, voice="Orus", accounts=(AccountId.PSYCHOLOGY,), output_dir=tmp_path),
+        transport=stub,
+        environ={"GEMINI_API_KEY": "env-only-key"},
+    )
+
+    sample = report["samples"][0]
+    assert sample["model"] == "gemini-3.8-flash-lite-tts"
+    assert sample["attempts"] == 2
+    assert "timed out" in sample["fallback_reason"]
+
+
 def test_a_live_probe_pins_the_requested_model(
     stub_transport, tmp_path: pathlib.Path
 ) -> None:

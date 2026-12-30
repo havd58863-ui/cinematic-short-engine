@@ -17,7 +17,13 @@ from typing import Any
 
 from pydantic import Field
 
-from engine.brain.transport import Transport, TransportError, UrllibTransport, redact_secrets
+from engine.brain.transport import (
+    Transport,
+    TransportError,
+    UrllibTransport,
+    is_retryable_error,
+    redact_secrets,
+)
 from engine.config import load_voices_config
 from engine.contracts import AccountId, StrictModel
 from engine.edit.render import require_binary, run_media_command
@@ -25,9 +31,6 @@ from engine.edit.render import require_binary, run_media_command
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 API_KEY_ENVS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 KOKORO_ENDPOINT_ENV = "KOKORO_BASE_URL"
-# 429 is a rate answer, 500/503 say the model is momentarily unavailable: the lite model
-# may still serve this text. 400/401/402/403 never will, so they stop at once.
-RETRYABLE_STATUSES = frozenset({429, 500, 503})
 DEFAULT_BACKOFF_SECONDS = 2.0
 BACKOFF_CAP_SECONDS = 30.0
 
@@ -52,33 +55,6 @@ class SynthesisResult(StrictModel):
     model: str | None = None
     attempts: int = Field(default=1, ge=1)
     fallback_reason: str | None = None
-
-
-# Only read when a transport raises without a status (a proxy page, a broken socket).
-RETRYABLE_MARKERS = (
-    "429",
-    "resource_exhausted",
-    "quota",
-    "rate limit",
-    "rate_limit",
-    "too many requests",
-    "overloaded",
-    "500",
-    "503",
-    "unavailable",
-    "internal error",
-    "server error",
-    "try again",
-)
-
-
-def is_retryable_error(exc: TransportError) -> bool:
-    """Whether another model may still serve this text: 429/500/503, never a bad request."""
-    status = getattr(exc, "status", None)
-    if isinstance(status, int):
-        return status in RETRYABLE_STATUSES
-    lowered = str(exc).lower()
-    return any(marker in lowered for marker in RETRYABLE_MARKERS)
 
 
 def _decode_audio(encoded: str, source: str) -> bytes:

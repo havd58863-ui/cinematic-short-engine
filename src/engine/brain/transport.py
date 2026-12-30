@@ -52,6 +52,56 @@ class TransportError(RuntimeError):
         self.retry_after = retry_after
 
 
+# 429 is a rate answer, 500/503 say the model is momentarily unavailable: another model
+# may still serve this request. 400/401/402/403 never will, so they stop at once.
+RETRYABLE_STATUSES = frozenset({429, 500, 503})
+# Read only when a transport raises without a status: a read timeout, a reset socket or a
+# proxy page carries no HTTP code, yet the next model may still answer.
+RETRYABLE_MARKERS = (
+    "429",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "overloaded",
+    "500",
+    "503",
+    "unavailable",
+    "internal error",
+    "server error",
+    "try again",
+    "timed out",
+    "timeout",
+    "read operation timed out",
+    "connection reset",
+    "connection aborted",
+    "connection refused",
+    "connection error",
+    "broken pipe",
+    "remote end closed",
+    "eof occurred",
+    "temporary failure in name resolution",
+    "network is unreachable",
+    "no route to host",
+)
+
+
+def is_retryable_error(exc: BaseException) -> bool:
+    """Whether another model may still serve this request.
+
+    A status, when present, is authoritative: a 400 whose body mentions a timeout is
+    still a bad request. Without a status, a timeout or a broken connection is retryable.
+    """
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):
+        return status in RETRYABLE_STATUSES
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    lowered = str(exc).lower()
+    return any(marker in lowered for marker in RETRYABLE_MARKERS)
+
+
 class Transport(Protocol):
     def request_json(
         self,
