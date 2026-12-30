@@ -1,0 +1,57 @@
+# Narrative craft for account_02_storytelling only.
+#
+# `engine.brain.guidance` reads this file for the storytelling account and for no
+# other, so the psychology writer never sees a form and cannot borrow its vocabulary.
+# Each form is a way to organise one idea, not a plot to fill: the account identity
+# decides how it feels, the form decides what holds it together.
+
+principle: >-
+  Identity is a compass, not a plot template. The account's world, light and voice make a
+  story feel like this channel; they never decide what happens. Pick the single form that
+  the idea itself asks for, and let that form carry the beats.
+
+forms:
+  mystery_reveal:
+    engine: "a gap the viewer feels before they can name it"
+    shape: "open on the absence, hand over one honest clue early, withhold one fact, and let the viewer assemble the answer a beat before the character does"
+    ending: "the reveal reframes an object or a line already seen, and it costs the character something"
+  memory_nostalgia:
+    engine: "one specific object carrying a whole season of a life"
+    shape: "start inside the memory, let a physical detail carry the feeling, then let the present intrude once"
+    ending: "the same object returns in the present with a changed meaning, not a changed appearance"
+  wonder_discovery:
+    engine: "something ordinary behaving as though it were not"
+    shape: "establish the ordinary plainly, notice the wrongness late, then follow the smallest possible proof"
+    ending: "wonder lands on a person, not on a spectacle; what changes is how someone looks at the world"
+  quest_adventure:
+    engine: "a want sharp enough to move someone who has been still"
+    shape: "name the want in the first breaths, price it once, then let the world answer with a cost"
+    ending: "the want is met or refused, and the character's reason for wanting it has changed"
+  relationship_bond:
+    engine: "two people who cannot say the thing directly"
+    shape: "show the bond through a shared action or object, let the unsaid thing press once, then let one of them move"
+    ending: "a small gesture settles what dialogue could not, or visibly fails to"
+  quiet_accumulation:
+    engine: "a repetition that slowly turns unbearable or tender"
+    shape: "repeat one concrete action three times, change a single variable each time, and let the third break the pattern"
+    ending: "the pattern is named by its absence: the viewer notices the repetition that stops"
+  folktale_cycle:
+    engine: "a rule the world obeys whether or not anyone believes it"
+    shape: "state the rule early as fact, test it once cheaply, then test it once at real cost"
+    ending: "the rule holds and the telling returns to its first image, closed"
+  homecoming_belonging:
+    engine: "a return that finds the place unchanged and the person changed"
+    shape: "arrive at a known threshold, measure the difference in one familiar detail, then wait for one person to recognise them"
+    ending: "belonging is granted, withheld or renegotiated; never simply assumed"
+
+craft_rules:
+  - "Fair mystery: plant every clue the reveal needs before the reveal, in plain sight. A fact invented at the reveal is a cheat the viewer feels even when they cannot name it."
+  - "Concrete nostalgia: use the object, the sound of it, what it cost, the walk home. A named feeling is weaker than the detail that causes it, and a generic detail ('old memories', 'better days') is weaker than both."
+  - "Earned turn: the emotional_turn must be caused by something already seen, not announced. If the turn still works with the movement removed, the movement is decoration."
+  - "One engine per script: mystery, nostalgia, wonder, pursuit, bond, repetition, rule or return. Pick one and keep the others subordinate."
+
+repetition_rules:
+  - "Change the engine, not the mood: rotate between mystery, nostalgia, wonder, pursuit, bond, repetition, rule and return."
+  - "Change the relationship: siblings, two strangers, a marriage, a mentor and a student, a community, a person and a place all read differently, so choose the one the idea needs and never reuse the last one."
+  - "Change the ending: a reveal, a return, a refusal and a quiet acceptance are four different endings, and the last script already spent one of them."
+  - "Renaming is not rewriting: new names, colours or props over the same beat list is the same story with a new coat."
