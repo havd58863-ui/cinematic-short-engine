@@ -60,6 +60,7 @@ def test_the_primary_model_answers_and_the_key_stays_in_a_header(stub_transport)
     assert stub.calls[0]["payload"]["generationConfig"]["responseMimeType"] == "application/json"
     assert client.telemetry == {
         "answered_model": PRIMARY_MODEL,
+        "provider": "gemini",
         "api_attempts": 1,
         "fallback_reason": None,
     }
@@ -99,7 +100,7 @@ def test_a_bad_request_or_bad_key_stops_at_the_first_model(stub_transport, statu
 
 def test_an_exhausted_chain_names_every_model(stub_transport) -> None:
     stub = stub_transport(
-        [TransportError(f"HTTP {status}", status=status) for status in (429, 503, 500, 503)]
+        [TransportError(f"HTTP {status}", status=status) for status in (429, 503, 500, 503, 503)]
     )
 
     with pytest.raises(GeminiWriterError) as caught:
@@ -311,6 +312,7 @@ def test_the_stage_records_which_model_answered(
     assert metrics["script_mode"] == "gemini"
     assert metrics["writer"] == PRIMARY_MODEL
     assert metrics["answered_model"] == FALLBACK_MODEL
+    assert metrics["provider"] == "gemini"
     assert metrics["api_attempts"] == 2
     assert "429" in metrics["fallback_reason"]
 

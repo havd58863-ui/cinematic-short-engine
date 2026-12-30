@@ -96,7 +96,7 @@ def test_render_produces_a_master_that_passes_the_gates(
     assert report.ok, report.failures
 
 
-def test_the_master_caps_the_bitrate_under_telegrams_upload_limit(
+def test_the_master_is_not_capped_for_a_telegram_upload(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, make_tone: Callable[..., pathlib.Path]
 ) -> None:
     request = SliceRequest(output_dir=tmp_path, duration_seconds=5.0)
@@ -114,10 +114,10 @@ def test_the_master_caps_the_bitrate_under_telegrams_upload_limit(
     render_edl(edl, cues, audio, output, preset="ultrafast")
 
     command = commands[-1]
-    assert command.count("-maxrate") == 1
-    assert command.count("-bufsize") == 1
-    assert command[command.index("-maxrate") + 1] == "3500k"
-    assert command[command.index("-bufsize") + 1] == "7000k"
+    # The Telegram 50 MB cap is gone: the master is downloaded from the Artifact.
+    assert "-maxrate" not in command
+    assert "-bufsize" not in command
+    assert command[command.index("-crf") + 1] == "20"
 
 
 def _element(

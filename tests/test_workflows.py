@@ -125,12 +125,28 @@ def test_the_default_run_id_passes_the_check_for_every_account(
 def test_the_default_live_run_id_also_keeps_the_slug_clean(
     workflow: dict, tmp_path: pathlib.Path, account: str
 ) -> None:
-    result = _resolve(workflow, tmp_path, account=account, mode="live", duration="8", run_id="")
+    result = _resolve(
+        workflow, tmp_path, account=account, mode="live", duration="8", run_id="",
+        script_mode="gemini",
+    )
 
     assert result.returncode == 0, result.stderr
     assert _resolved(tmp_path / "github_env")["RUN_ID"] == (
         f"gh-{account.replace('_', '-')}-live-7"
     )
+
+
+def test_a_live_stub_run_is_refused_by_the_workflow(
+    workflow: dict, tmp_path: pathlib.Path
+) -> None:
+    result = _resolve(
+        workflow, tmp_path, account=ACCOUNTS[0], mode="live", duration="8", run_id="",
+        script_mode="stub",
+    )
+
+    assert result.returncode != 0
+    assert "spend real credit" in result.stdout
+    assert (tmp_path / "github_env").read_text(encoding="utf-8") == ""
 
 
 def test_a_given_run_id_is_kept_as_is(workflow: dict, tmp_path: pathlib.Path) -> None:

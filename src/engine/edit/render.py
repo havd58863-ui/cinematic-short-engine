@@ -550,11 +550,8 @@ def render_edl(
             preset,
             "-crf",
             "20",
-            # Telegram bots upload at most 50 MB; this keeps a 90 s master near 42 MB.
-            "-maxrate",
-            "3500k",
-            "-bufsize",
-            "7000k",
+            # No maxrate cap: the approval is a text message and the master is downloaded
+            # from the Actions Artifact, so the encoder may spend bits on quality.
             "-pix_fmt",
             "yuv420p",
             "-r",

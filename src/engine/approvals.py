@@ -12,9 +12,9 @@ import asyncio
 import os
 import pathlib
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from pydantic import Field
 
@@ -37,6 +37,49 @@ class ApprovalRequest(StrictModel):
     summary: str = Field(min_length=1, max_length=2000)
     video_path: pathlib.Path
     quality: dict[str, float | int | str | bool] = Field(default_factory=dict)
+    duration_seconds: float | None = Field(default=None, ge=0)
+    size_bytes: int | None = Field(default=None, ge=0)
+
+
+def github_run_url(environ: Mapping[str, str] | None = None) -> str | None:
+    """The Actions run page the owner downloads the Artifact from, when the job names it."""
+    env = os.environ if environ is None else environ
+    repo = str(env.get("GITHUB_REPOSITORY") or "").strip()
+    run_id = str(env.get("GITHUB_RUN_ID") or "").strip()
+    if not (repo and run_id):
+        return None
+    server = str(env.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
+    return f"{server}/{repo}/actions/runs/{run_id}"
+
+
+def _human_mb(size_bytes: int) -> str:
+    return f"{size_bytes / (1024 * 1024):.1f} MB"
+
+
+def approval_text(
+    request: ApprovalRequest, environ: Mapping[str, str] | None = None
+) -> str:
+    """A text-only summary; the video is downloaded from the Actions Artifact, never uploaded."""
+    lines = [f"Run {request.run_id} — {request.account.value}", request.summary]
+    if request.duration_seconds is not None:
+        lines.append(f"Duration: {request.duration_seconds:.1f}s")
+    size = request.size_bytes
+    if size is None and request.video_path.is_file():
+        size = request.video_path.stat().st_size
+    if size is not None:
+        lines.append(f"Size: {_human_mb(size)}")
+    ok = request.quality.get("ok")
+    if ok is not None:
+        checks = request.quality.get("checks")
+        summary = f"Quality: {'passed' if ok else 'failed'}"
+        if checks is not None:
+            summary += f" ({checks} checks)"
+        lines.append(summary)
+    url = github_run_url(environ)
+    if url:
+        lines.append(f"Download final.mp4 from GitHub Actions:\n{url}")
+    lines.append("Review the video, then Approve or Reject.")
+    return "\n".join(lines)
 
 
 class ApprovalChannel(Protocol):
@@ -130,10 +173,12 @@ class TelegramApprovalChannel:
         environ: Mapping[str, str] | None = None,
         poll_interval: float = 2.0,
         default_timeout: float = 900.0,
+        bot_factory: Callable[[str], Any] | None = None,
     ) -> None:
         self._env = os.environ if environ is None else environ
         self._poll_interval = poll_interval
         self._default_timeout = default_timeout
+        self._bot_factory = bot_factory
 
     def credentials(self) -> tuple[str, int]:
         token = self._env.get(TELEGRAM_TOKEN_ENV)
@@ -165,7 +210,7 @@ class TelegramApprovalChannel:
         except ImportError as exc:  # pragma: no cover - the dependency ships in the core lock
             raise ApprovalError("python-telegram-bot is not installed") from exc
 
-        bot = Bot(token)
+        bot = self._bot_factory(token) if self._bot_factory else Bot(token)
         keyboard = InlineKeyboardMarkup(
             [
                 [
@@ -178,11 +223,11 @@ class TelegramApprovalChannel:
                 ]
             ]
         )
-        prompt = await bot.send_video(
+        prompt = await bot.send_message(
             chat_id=chat_id,
-            video=str(request.video_path),
-            caption=request.summary,
+            text=approval_text(request, self._env),
             reply_markup=keyboard,
+            disable_web_page_preview=True,
         )
         deadline = time.monotonic() + timeout
         offset: int | None = None

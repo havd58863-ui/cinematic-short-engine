@@ -53,17 +53,20 @@ class _Unavailable:
         return {"candidates": [{"content": {"parts": [{"text": json.dumps({"ok": True})}]}}]}
 
 
-def test_three_unavailable_models_reach_the_last_one() -> None:
-    transport = _Unavailable(failures=3)
+def test_four_unavailable_models_reach_the_last_one() -> None:
+    transport = _Unavailable(failures=4)
     client = GeminiClient(
-        transport=transport, environ={"GEMINI_API_KEY": "k"}, backoff_seconds=0
+        transport=transport,
+        environ={"GEMINI_API_KEY": "k"},
+        backoff_seconds=0,
+        sleep=lambda seconds: None,
     )
     reply = client.generate_json("write")
     assert reply.model == MODEL_CHAIN[-1]
-    assert reply.attempts == 4
+    assert reply.attempts == 5
     levels = [p["generationConfig"]["thinkingConfig"]["thinkingLevel"] for p in transport.payloads]
     assert levels == [THINKING_LEVELS[model] for model in MODEL_CHAIN]
-    assert levels == ["minimal", "minimal", "low", "medium"]
+    assert levels == ["minimal", "minimal", "low", "medium", "low"]
 
 
 def _story_section() -> str:
