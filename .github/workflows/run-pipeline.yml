@@ -18,7 +18,7 @@ on:
         type: choice
         options: [offline, live]
       duration:
-        description: "publish = 70-90 s; 5-8 = test clip"
+        description: "publish = narration length (60-120 s); 5-8 = test clip"
         required: true
         default: publish
         type: string
@@ -193,7 +193,7 @@ jobs:
           mkdir -p "$RUN_DIR"
           args=(run-pipeline --json --account "$ACCOUNT" --run-id "$RUN_ID")
           args+=(--upscaler "$UPSCALER" --script-mode "$SCRIPT_MODE")
-          # publish follows the mastered narration (70-90 s); only a test clip passes seconds.
+          # publish follows the mastered narration (60-120 s); only a test clip passes seconds.
           [ "$DURATION" != "publish" ] && args+=(--duration "$DURATION")
           [ -n "$SCRIPT_FILE" ] && args+=(--script-file "$SCRIPT_FILE")
           [ "$MODE" = "live" ] && args+=(--live)

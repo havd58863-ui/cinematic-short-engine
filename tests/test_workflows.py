@@ -88,7 +88,9 @@ def test_every_requested_input_exists_with_a_safe_default(workflow: dict) -> Non
     assert inputs["script_mode"]["default"] == "stub"
     assert inputs["script_file"]["default"] == ""
     assert inputs["duration"]["default"] == "publish"
-    assert inputs["duration"]["description"] == "publish = 70-90 s; 5-8 = test clip"
+    assert (
+        inputs["duration"]["description"] == "publish = narration length (60-120 s); 5-8 = test clip"
+    )
 
 
 def test_runs_are_serialized_per_account_without_cancelling(workflow: dict) -> None:

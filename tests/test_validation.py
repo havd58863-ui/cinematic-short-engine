@@ -175,8 +175,8 @@ def test_constraints_are_read_from_writing_gate():
     assert psych.min_english_ratio == 0.95
     assert psych.max_repetition_ratio == 0.15
     assert psych.duplication_threshold == 0.85
-    assert story.total_words == (190, 225)
-    assert story.beat_budgets["journey"] == BeatBudget(min_words=61, max_words=95)
+    assert story.total_words == (160, 195)
+    assert story.beat_budgets["journey"] == BeatBudget(min_words=53, max_words=82)
     assert "hero_shot" in story.required_fields
     edit = load_script_constraints(AccountId.PSYCHOLOGY, task_type="edit")
     assert "edits" in edit.required_fields

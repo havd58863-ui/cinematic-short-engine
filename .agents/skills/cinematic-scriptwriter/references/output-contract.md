@@ -22,7 +22,7 @@ Timing is not stored as fact; the checker prints an estimate per beat at 2.5 wor
 
 See `examples/` for one passing file per account.
 
-Run it offline; no `--duration` means a publish run at the narration length (70-90 s):
+Run it offline; no `--duration` means a publish run at the narration length (60-120 s, never retimed):
 
 ```bash
 python -m engine.cli run-pipeline --account account_01_psychology \
