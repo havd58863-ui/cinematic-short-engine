@@ -8,6 +8,7 @@ import pytest
 
 from engine.brain import transport as transport_module
 from engine.brain.ollama import OllamaClient, OllamaError
+from engine.brain.reply import ScriptReply
 from engine.brain.transport import TransportError, UrllibTransport, redact_secrets
 from engine.brain.writing import (
     ScriptWriter,
@@ -15,10 +16,12 @@ from engine.brain.writing import (
     build_writing_prompt,
     script_text,
 )
-from engine.contracts import AccountId
+from engine.contracts import AccountId, StageStatus
+from engine.orchestrator.pipeline import PipelineContext, PipelineRequest, _stage_script
 from engine.validation import load_script_constraints
 
 PSYCH = AccountId.PSYCHOLOGY
+STORY = AccountId.STORYTELLING
 CONSTRAINTS = load_script_constraints(PSYCH)
 
 
@@ -37,6 +40,31 @@ def valid_psych() -> dict:
         "psychological_mechanism": filler("m", 70),
         "realization": filler("r", 55),
         "final_line": filler("f", 15),
+    }
+
+
+def story_script(
+    *,
+    cold_open: int = 12,
+    question: int = 12,
+    journey: int = 55,
+    discovery: int = 30,
+    emotional_turn: int = 25,
+    payoff: int = 23,
+    after_image: int = 12,
+) -> dict:
+    return {
+        "account": STORY.value,
+        "title": "The Lamp That Waited",
+        "world": "A northern town under low grey light.",
+        "hero_shot": "A lone figure at a rain-bright window.",
+        "cold_open": filler("co", cold_open),
+        "question": filler("qu", question),
+        "journey": filler("jo", journey),
+        "discovery": filler("di", discovery),
+        "emotional_turn": filler("et", emotional_turn),
+        "payoff": filler("pa", payoff),
+        "after_image": filler("ai", after_image),
     }
 
 
@@ -296,11 +324,154 @@ def test_the_prepared_client_replays_the_script_file(tmp_path) -> None:
 def test_a_prepared_script_passes_the_same_gates(tmp_path) -> None:
     from engine.brain.stub import PreparedScriptClient
 
-    broken = valid_psych() | {"hook": "too short."}
+    broken = valid_psych() | {"hook": filler("h", 30)}
     path = tmp_path / "script.json"
     path.write_text(json.dumps(broken), encoding="utf-8")
 
-    with pytest.raises(WritingFailed, match="hook"):
+    with pytest.raises(WritingFailed, match="HOOK_TOO_LONG"):
         ScriptWriter(PreparedScriptClient(path), account=PSYCH, repair_attempts=0).write(
             "Why waiting for certainty quietly becomes the decision."
         )
+
+
+def test_a_219_word_story_is_written_first_time(stub_transport) -> None:
+    script = story_script(
+        question=13, journey=70, discovery=45, emotional_turn=35, payoff=32
+    )
+    stub = stub_transport([reply(script)])
+
+    draft = ScriptWriter(OllamaClient(transport=stub, environ={}), account=STORY).write(
+        "A library book returns every ten years."
+    )
+
+    assert draft.attempts == 1
+    assert draft.length_warnings == []
+    assert len(stub.calls) == 1
+
+
+def test_a_story_over_the_soft_max_is_accepted_with_length_warnings(stub_transport) -> None:
+    script = story_script(
+        cold_open=18,
+        question=18,
+        journey=90,
+        discovery=50,
+        emotional_turn=40,
+        payoff=40,
+        after_image=14,
+    )
+    stub = stub_transport([reply(script)] * 3)
+    writer = ScriptWriter(
+        OllamaClient(transport=stub, environ={}), account=STORY, repair_attempts=2
+    )
+
+    draft = writer.write("A library book returns every ten years.")
+
+    assert draft.attempts == 3
+    assert draft.length_warnings
+    assert any("WORDS_ABOVE_MAX" in warning for warning in draft.length_warnings)
+    assert all("LENGTH_OUT_OF_SAFETY" not in warning for warning in draft.length_warnings)
+    assert len(stub.calls) == 3
+
+
+def test_a_story_beyond_the_hard_safety_range_is_never_accepted(stub_transport) -> None:
+    script = story_script(
+        cold_open=19,
+        question=19,
+        journey=100,
+        discovery=60,
+        emotional_turn=50,
+        payoff=45,
+        after_image=7,
+    )
+    stub = stub_transport([reply(script)] * 3)
+    writer = ScriptWriter(
+        OllamaClient(transport=stub, environ={}), account=STORY, repair_attempts=2
+    )
+
+    with pytest.raises(WritingFailed) as caught:
+        writer.write("A library book returns every ten years.")
+
+    assert any("LENGTH_OUT_OF_SAFETY" in issue for issue in caught.value.issues)
+
+
+def test_a_story_below_the_hard_safety_floor_is_never_accepted(stub_transport) -> None:
+    script = story_script(
+        cold_open=10,
+        question=8,
+        journey=20,
+        discovery=10,
+        emotional_turn=8,
+        payoff=7,
+        after_image=7,
+    )
+    stub = stub_transport([reply(script)] * 3)
+    writer = ScriptWriter(
+        OllamaClient(transport=stub, environ={}), account=STORY, repair_attempts=2
+    )
+
+    with pytest.raises(WritingFailed) as caught:
+        writer.write("A library book returns every ten years.")
+
+    assert any("LENGTH_OUT_OF_SAFETY" in issue for issue in caught.value.issues)
+
+
+def test_a_cross_account_leak_is_never_softened(stub_transport) -> None:
+    script = story_script(
+        cold_open=18,
+        question=18,
+        journey=90,
+        discovery=50,
+        emotional_turn=40,
+        payoff=40,
+        after_image=14,
+    )
+    script["journey"] = with_term("psychological mechanism", 90)
+    stub = stub_transport([reply(script)] * 3)
+    writer = ScriptWriter(
+        OllamaClient(transport=stub, environ={}), account=STORY, repair_attempts=2
+    )
+
+    with pytest.raises(WritingFailed) as caught:
+        writer.write("A library book returns every ten years.")
+
+    assert any("CROSS_ACCOUNT_TERM" in issue for issue in caught.value.issues)
+
+
+def test_the_script_stage_records_length_warnings(tmp_path) -> None:
+    script = story_script(
+        cold_open=18,
+        question=18,
+        journey=90,
+        discovery=50,
+        emotional_turn=40,
+        payoff=40,
+        after_image=14,
+    )
+
+    class FixedClient:
+        model = "fixed"
+
+        def generate_json(self, prompt: str) -> ScriptReply:
+            return ScriptReply(model="fixed", payload=script, attempts=1)
+
+    ctx = PipelineContext(
+        request=PipelineRequest(
+            account=STORY,
+            output_dir=tmp_path,
+            brief="A library book returns every ten years.",
+        ),
+        script_client=FixedClient(),
+        voice=None,
+        shots=None,
+        approvals=None,
+        references_provider=None,
+    )
+
+    outcome = _stage_script(ctx)
+
+    assert outcome.result.status is StageStatus.COMPLETED
+    written = json.loads((tmp_path / "script.json").read_text(encoding="utf-8"))
+    assert written["length_warnings"]
+    assert any("WORDS_ABOVE_MAX" in warning for warning in written["length_warnings"])
+    assert "WORDS_ABOVE_MAX" in outcome.result.metrics["length_warnings"]
+    assert outcome.result.metrics["length_warning_count"] == len(written["length_warnings"])

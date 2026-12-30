@@ -194,10 +194,27 @@ def test_whitespace_only_required_field_rejected():
     assert next(i for i in report.issues if i.code is FailureCode.EMPTY_FIELD).field == "visual_metaphor"
 
 
+def test_a_219_word_story_passes_validation_first_time():
+    obj = valid_story()
+    obj["question"] = filler("qu", 13)
+    obj["journey"] = filler("jo", 70)
+    obj["discovery"] = filler("di", 45)
+    obj["emotional_turn"] = filler("et", 35)
+    obj["payoff"] = filler("pa", 32)
+    obj["after_image"] = filler("ai", 12)
+
+    report = validate_script(obj, STORY)
+
+    assert report.status is ValidationStatus.PASSED
+    assert report.issues == []
+    assert report.metrics["spoken_words"] == 219
+
+
 def test_constraints_are_read_from_writing_gate():
     psych = load_script_constraints(AccountId.PSYCHOLOGY)
     story = load_script_constraints(AccountId.STORYTELLING)
-    assert psych.total_words == (155, 200)
+    assert psych.total_words == (130, 250)
+    assert psych.hard_total_words == (80, 290)
     assert psych.beat_budgets["hook"] == BeatBudget(min_words=5, max_words=12)
     assert psych.hook_field == "hook"
     assert psych.hook_max_words == 12
@@ -208,8 +225,9 @@ def test_constraints_are_read_from_writing_gate():
     assert psych.min_english_ratio == 0.95
     assert psych.max_repetition_ratio == 0.15
     assert psych.duplication_threshold == 0.85
-    assert story.total_words == (160, 195)
-    assert story.beat_budgets["journey"] == BeatBudget(min_words=34, max_words=90)
+    assert story.total_words == (130, 260)
+    assert story.hard_total_words == (80, 290)
+    assert story.beat_budgets["journey"] == BeatBudget(min_words=34, max_words=110)
     assert "hero_shot" in story.required_fields
     edit = load_script_constraints(AccountId.PSYCHOLOGY, task_type="edit")
     assert "edits" in edit.required_fields

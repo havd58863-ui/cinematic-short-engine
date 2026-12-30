@@ -11,7 +11,7 @@ Scripts are English only. `config/writing_gate.yaml` and `config/accounts/*.yaml
 
 | Profile | Spoken words | Use | Accepted by the engine |
 |---|---|---|---|
-| `engine` (default) | psychology 155-200, storytelling 160-195 | pipeline runs (about 68-85 s of narration) | yes |
+| `engine` (default) | psychology 130-250, storytelling 130-260 | pipeline runs (about 50-105 s of narration) | yes |
 | `test` | 12-20 (about 5-8 s) | hook experiments | no |
 | `short` | 70-150 (about 30-60 s) | manual publishing drafts | no |
 

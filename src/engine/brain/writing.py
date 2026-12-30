@@ -2,8 +2,10 @@
 
 `validate_script` and `detect_cross_account_leaks` decide when a draft is
 acceptable. When they refuse it, their exact issues become the repair
-instructions for the next attempt; after the bounded budget the loop raises
-`WritingFailed` with every issue instead of downgrading to a warning.
+instructions for the next attempt. After the bounded budget the loop raises
+`WritingFailed`, unless the only remaining issues are soft length warnings and
+the draft is inside the hard safety range: then it accepts the cleanest draft
+and records those warnings instead of killing the run.
 """
 
 from __future__ import annotations
@@ -18,8 +20,10 @@ from pydantic import Field
 from engine.brain.guidance import load_guidance
 from engine.contracts import AccountId, StrictModel
 from engine.validation import (
+    SOFT_LENGTH_CODES,
     CrossAccountLeak,
     ScriptConstraints,
+    ValidationReport,
     detect_cross_account_leaks,
     load_account_leaks,
     load_script_constraints,
@@ -39,6 +43,7 @@ class ScriptDraft(StrictModel):
     script: dict[str, Any]
     attempts: int = Field(ge=1)
     elapsed_seconds: float = Field(ge=0)
+    length_warnings: list[str] = Field(default_factory=list)
 
 
 def build_writing_prompt(
@@ -92,6 +97,17 @@ def _issue_strings(report, leaks: Sequence[CrossAccountLeak]) -> list[str]:
     return list(dict.fromkeys(strings))
 
 
+def _distance_from_range(report: ValidationReport, constraints: ScriptConstraints) -> int:
+    """How far the spoken total sits outside the soft range; 0 when inside it."""
+    total = int(report.metrics.get("spoken_words", 0))
+    low, high = constraints.total_words
+    if total < low:
+        return low - total
+    if total > high:
+        return total - high
+    return 0
+
+
 class ScriptWriter:
     def __init__(
         self,
@@ -118,6 +134,7 @@ class ScriptWriter:
     def write(self, brief: str) -> ScriptDraft:
         started = time.monotonic()
         issues: list[str] = []
+        best: tuple[tuple[int, int], dict[str, Any], list[str]] | None = None
         for attempt in range(1, self.max_attempts + 1):
             prompt = build_writing_prompt(
                 account=self._account,
@@ -137,6 +154,19 @@ class ScriptWriter:
                     attempts=attempt,
                     elapsed_seconds=round(time.monotonic() - started, 3),
                 )
+            if not leaks and all(issue.code in SOFT_LENGTH_CODES for issue in report.issues):
+                score = (len(report.issues), _distance_from_range(report, self._constraints))
+                if best is None or score < best[0]:
+                    best = (score, script, issues)
+        if best is not None:
+            _, script, warnings = best
+            return ScriptDraft(
+                account=self._account,
+                script=script,
+                attempts=self.max_attempts,
+                elapsed_seconds=round(time.monotonic() - started, 3),
+                length_warnings=warnings,
+            )
         raise WritingFailed(
             f"{self._account.value} script failed validation after {self.max_attempts} attempts: "
             + "; ".join(issues),

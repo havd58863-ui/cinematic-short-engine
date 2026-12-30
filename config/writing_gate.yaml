@@ -36,34 +36,35 @@ constraints:
     required_fields:
       write: [hook, curiosity, psychological_mechanism, realization, final_line, title, hook_family, visual_metaphor]
       edit: [hook, curiosity, psychological_mechanism, realization, final_line, edits, self_scores]
-    total_words: [155, 200]  # ~70-90 s of narration
+    total_words: [130, 250]  # ~50-100 s of narration
     hook_field: hook
     hook_max_words: 12
     # Per-beat floors/ceilings absorb natural variation; total_words is the aggregate gate.
     beat_budgets:
       hook: [5, 12]
-      curiosity: [21, 53]
-      psychological_mechanism: [39, 94]
-      realization: [29, 72]
-      final_line: [8, 22]
+      curiosity: [21, 60]
+      psychological_mechanism: [39, 110]
+      realization: [29, 85]
+      final_line: [8, 28]
     must_differ: [[psychological_mechanism, realization], [realization, final_line]]
   account_02_storytelling:
     spoken_fields: [cold_open, question, journey, discovery, emotional_turn, payoff, after_image]
     required_fields:
       write: [cold_open, question, journey, discovery, emotional_turn, payoff, after_image, title, world, hero_shot]
       edit: [cold_open, question, journey, discovery, emotional_turn, payoff, after_image, edits, self_scores]
-    total_words: [160, 195]  # ~68-85 s of narration; live #20 spoke 190-225 words in 101.6 s
+    total_words: [130, 260]  # ~50-105 s of narration; live #25 wrote 219 words
     # Per-beat floors/ceilings absorb natural variation; total_words is the aggregate gate.
     beat_budgets:
       cold_open: [7, 19]
       question: [7, 19]
-      journey: [34, 90]
-      discovery: [20, 53]
-      emotional_turn: [16, 48]
-      payoff: [16, 48]
+      journey: [34, 110]
+      discovery: [20, 65]
+      emotional_turn: [16, 58]
+      payoff: [16, 58]
       after_image: [6, 18]
     must_differ: [[after_image, hero_shot], [cold_open, question], [discovery, emotional_turn]]
   shared:
+    hard_total_words: [80, 290]  # never accepted outside this, even as a length warning
     min_english_ratio: 0.95
     max_repetition_ratio: 0.15
     duplication_threshold: 0.85
