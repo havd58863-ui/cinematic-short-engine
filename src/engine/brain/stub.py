@@ -45,12 +45,36 @@ class StubScriptClient:
         prefix = "".join(character for character in field if character.isalpha())[:2] or "xx"
         return " ".join(f"{prefix}{index}" for index in range(count)) + "."
 
+    def _counts(self) -> dict[str, int]:
+        """Beat counts that reach the total floor, since per-beat floors no longer sum to it."""
+        budgets = {
+            field: budget
+            for field in self._constraints.spoken_fields
+            if (budget := self._constraints.beat_budgets.get(field)) is not None
+        }
+        counts = {field: budget.min_words for field, budget in budgets.items()}
+        target = self._constraints.total_words[0]
+        total = sum(counts.values())
+        while total < target:
+            grew = False
+            for field, budget in budgets.items():
+                if total >= target:
+                    break
+                if counts[field] < budget.max_words:
+                    counts[field] += 1
+                    total += 1
+                    grew = True
+            if not grew:
+                break
+        return counts
+
     def script(self) -> dict[str, Any]:
         script: dict[str, Any] = {"account": self._account.value}
+        counts = self._counts()
         for field in self._constraints.required_fields:
             budget = self._constraints.beat_budgets.get(field)
             if budget is not None:
-                script[field] = self._filler(field, budget.min_words)
+                script[field] = self._filler(field, counts.get(field, budget.min_words))
             else:
                 script[field] = _FIXED_FIELDS.get(
                     field, f"{field.replace('_', ' ').capitalize()} placeholder for the local run."
