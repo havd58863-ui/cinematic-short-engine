@@ -51,15 +51,15 @@ constraints:
     required_fields:
       write: [cold_open, question, journey, discovery, emotional_turn, payoff, after_image, title, world, hero_shot]
       edit: [cold_open, question, journey, discovery, emotional_turn, payoff, after_image, edits, self_scores]
-    total_words: [190, 225]  # ~70-90 s of narration
-    beat_budgets:
-      cold_open: [12, 22]
-      question: [12, 20]
-      journey: [61, 95]
-      discovery: [35, 55]
-      emotional_turn: [30, 50]
-      payoff: [30, 48]
-      after_image: [10, 18]
+    total_words: [160, 195]  # ~68-85 s of narration; live #20 spoke 190-225 words in 101.6 s
+    beat_budgets:  # scaled with the total so the beat minimums still add up to it
+      cold_open: [10, 19]
+      question: [10, 17]
+      journey: [53, 82]
+      discovery: [30, 48]
+      emotional_turn: [26, 43]
+      payoff: [26, 42]
+      after_image: [9, 16]
     must_differ: [[after_image, hero_shot], [cold_open, question], [discovery, emotional_turn]]
   shared:
     min_english_ratio: 0.95

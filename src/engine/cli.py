@@ -124,7 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--duration",
         type=float,
         default=None,
-        help="Test clip of 5-8 s; omit to publish at the narration length (70-90 s)",
+        help="Test clip of 5-8 s; omit to publish at the narration length (60-120 s)",
     )
     pipeline.add_argument(
         "--live",

@@ -1,7 +1,10 @@
 """Lay shots and captions over the narration, whatever its real length is.
 
-A publish run follows the mastered voice (70-90 s). An explicit 5-8 s duration
-stays as the test clip: three shots, one caption each.
+A publish run follows the mastered voice wherever it lands between 60 and 120 s:
+the cut is never retimed to hit a number, because speeding the voice up to fit is
+audible. Only a narration outside 30-125 s is refused, since that means a beat was
+lost or the script ran away. An explicit 5-8 s duration stays as the test clip:
+three shots, one caption each.
 """
 
 from __future__ import annotations
@@ -14,16 +17,18 @@ from dataclasses import dataclass
 from typing import Any
 
 from engine.contracts import AccountId
-from engine.edit.render import MediaError, require_binary, run_media_command
+from engine.edit.render import MediaError, require_binary
 from engine.visuals.style import apply_style
 
-PUBLISH_MIN_SECONDS = 70.0
-PUBLISH_MAX_SECONDS = 90.0
+PUBLISH_MIN_SECONDS = 60.0
+PUBLISH_MAX_SECONDS = 120.0
+# A publish cut is expected inside the band above, but only these limits fail the run.
+HARD_MIN_SECONDS = 30.0
+HARD_MAX_SECONDS = 125.0
 WORDS_PER_SECOND = 2.35  # estimate only; the mastered audio decides
 SHOT_SECONDS = 8.0
 CAPTION_WORDS = 6
 HEADLINE_SECONDS = 3.0
-MAX_TEMPO_CHANGE = 0.12  # beyond this the voice stops sounding natural
 FPS = 30
 
 
@@ -61,27 +66,15 @@ def audio_seconds(path: pathlib.Path) -> float:
     return float(result.stdout.strip())
 
 
-def fit_to_publish_range(path: pathlib.Path) -> float:
-    """Return the narration length, nudging its tempo when it just misses the range."""
+def publish_seconds(path: pathlib.Path) -> float:
+    """The narration length the whole cut follows: no retiming, only a broken length fails."""
     seconds = audio_seconds(path)
-    if PUBLISH_MIN_SECONDS <= seconds <= PUBLISH_MAX_SECONDS:
-        return seconds
-    low = seconds < PUBLISH_MIN_SECONDS
-    target = PUBLISH_MIN_SECONDS + 0.5 if low else PUBLISH_MAX_SECONDS - 0.5
-    tempo = seconds / target
-    if abs(tempo - 1) > MAX_TEMPO_CHANGE:
+    if not HARD_MIN_SECONDS <= seconds <= HARD_MAX_SECONDS:
         raise MediaError(
-            f"narration is {seconds:.1f}s, too far from {PUBLISH_MIN_SECONDS:.0f}-"
-            f"{PUBLISH_MAX_SECONDS:.0f}s to adjust; rewrite the script length"
+            f"narration is {seconds:.1f}s, outside the {HARD_MIN_SECONDS:.0f}-"
+            f"{HARD_MAX_SECONDS:.0f}s a script can produce; rewrite the script length"
         )
-    fitted = path.with_name(f"{path.stem}_fitted.wav")
-    run_media_command(
-        [require_binary("ffmpeg"), "-hide_banner", "-nostdin", "-y", "-i", str(path),
-         "-af", f"atempo={tempo:.5f}", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
-         str(fitted)]
-    )
-    fitted.replace(path)
-    return audio_seconds(path)
+    return seconds
 
 
 def _visual_prompts(script: Mapping[str, Any]) -> dict[str, str]:

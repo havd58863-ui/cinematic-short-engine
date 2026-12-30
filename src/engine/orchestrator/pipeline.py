@@ -62,8 +62,8 @@ from engine.lock import RunLockedError, run_lock
 from engine.orchestrator.timing import (
     beats_without_shots,
     estimate_seconds,
-    fit_to_publish_range,
     publish_cut,
+    publish_seconds,
     sanitize,
     test_clip,
 )
@@ -143,7 +143,7 @@ class PipelineRequest(StrictModel):
     output_dir: pathlib.Path
     run_id: str = Field(default="pipeline-local", min_length=4, max_length=120)
     brief: str | None = Field(default=None, min_length=8, max_length=4000)
-    # None = publish run that follows the 70-90 s narration; 5-8 = technical test clip.
+    # None = publish run that follows the narration (60-120 s); 5-8 = technical test clip.
     duration_seconds: float | None = Field(default=None, ge=5, le=8)
     offline: bool = True
     allow_fallback: bool = False
@@ -396,7 +396,7 @@ def _stage_voice(ctx: PipelineContext) -> StageOutcome:
         master = master_audio(ctx.output / AUDIO_NAME, ctx.output / MASTERED_NAME)
         if ctx.request.duration_seconds is None:
             # The voice is the clock: recut the timeline to what was actually spoken.
-            _write_direction(ctx, fit_to_publish_range(ctx.output / MASTERED_NAME))
+            _write_direction(ctx, publish_seconds(ctx.output / MASTERED_NAME))
     except (VoiceError, MediaError) as exc:
         return _failed(stage, f"voice failed: {exc}")
     artifacts = [AUDIO_NAME, MASTERED_NAME]
