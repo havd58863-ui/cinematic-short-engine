@@ -19,8 +19,8 @@ engines:
     audition_candidates: [Charon, Orus, Fenrir, Iapetus, Enceladus, Umbriel, Algenib, Rasalgethi, Alnilam, Schedar]
     control:
       - "voice_name (30 prebuilt voices; male candidates auditioned: Charon, Orus, Fenrir, Iapetus, Enceladus, Umbriel, Algenib, Rasalgethi, Alnilam, Schedar)"
-      - "turn-level style: speech_metadata.style (3.8 family) OR concise director instruction prefix (3.1 family)"
-      - "inline vocal tags inside the text: <short pause>, <sigh>, ... plus punctuation-driven micro-pauses from the script's performance cues"
+      - "turn-level style: the account style is sent as the request's systemInstruction field, never inside the spoken text"
+      - "no inline vocal tags in the text: <short pause>, <sigh>, [whisper], (laughs) are stripped before synthesis, so the voice says only script words; pacing comes from the punctuation"
       - "language_code + verbatim transcript (no instructions mixed into spoken text on 3.8)"
     synthesis_unit: scene        # synthesize whole scenes, not isolated short lines (natural prosody)
   kokoro:
@@ -33,6 +33,8 @@ account_01:
   model: gemini-3.8-flash-tts
   voice_name: Charon
   language: en
+  # The style is sent in the request's systemInstruction field, never inside the spoken text:
+  # Gemini TTS reads any text it is given, so a style pasted above the narration is spoken.
   style: "Deep, mature, controlled and cinematic. Warm low-mid body, slightly intimate. Conversational authority, never an announcer. Deliberate pacing with micro-pauses before realizations; contained tension and restraint."
   fallback: {engine: kokoro, voice_name: am_michael, speed: 0.97}
 account_02:

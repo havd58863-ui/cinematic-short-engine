@@ -1,6 +1,6 @@
 # Output contract
 
-One flat JSON object, no Markdown fence. Spoken fields stay at the top level because the engine reads them there. Extra keys are kept in `script.json` but the current pipeline ignores them: it builds its 3 shot prompts and subtitles from the first, middle and last spoken fields.
+One flat JSON object, no Markdown fence. Spoken fields stay at the top level because the engine reads them there. Extra keys are kept in `script.json` but the current pipeline ignores them: it builds its 3 shot prompts and subtitles from the first, middle and last spoken fields. The voice stage reads the spoken fields in order, strips labels, markdown, bracketed directions and inline vocal tags, and sends the remaining words as the whole narration: any text outside the spoken fields (`title`, `on_screen_text`, `visual_prompts`, scores) never reaches the voice.
 
 The cross-account scan reads **every** string, including `visual_prompts` and `self_review`, so never quote the other account's banned terms anywhere.
 
