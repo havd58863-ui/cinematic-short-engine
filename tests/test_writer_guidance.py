@@ -10,8 +10,10 @@ import pytest
 from engine.brain.gemini import MODEL_CHAIN, THINKING_LEVELS, GeminiClient
 from engine.brain.guidance import load_guidance
 from engine.brain.transport import TransportError
+from engine.brain.writing import build_writing_prompt
 from engine.config import find_config_dir, load_yaml
 from engine.contracts import AccountId
+from engine.validation import load_script_constraints
 
 STORY_FORMS = (
     "mystery_reveal",
@@ -28,6 +30,31 @@ GENERAL_RULES = (
     "The voice names what the image cannot",
     "Vary sentence length for the ear",
     "Change the structure, not the nouns",
+)
+STORY_CRAFT = (
+    "short-story depth",
+    "tactile folktale warmth",
+    "mature, human",
+    "understood on the first listen",
+    "no childish tone",
+    "no direct moralising",
+    "60-120 seconds",
+    "Clear human reason",
+    "concrete detail or a logical human motive",
+    "keeper of lost memories",
+    "house not on any map",
+    "floating/glowing books",
+    "memory flash in the air",
+    "forgotten village secrets",
+    "LANTERN ANIME in visual_prompts",
+    "practical warm light",
+    "No glowing magic, floating bodies or holographic effects",
+    "on_screen_text is a live line, not a slide title",
+    "deepen the feeling or the irony",
+    "Change the narrative form and the world",
+    "Change the relationship and the central purpose",
+    "Change the ending",
+    "library, a book, a red coat and a ten-year cycle",
 )
 
 
@@ -100,6 +127,39 @@ def test_the_forms_reference_is_complete_and_one_line_each() -> None:
     section = _story_section()
     for form in STORY_FORMS:
         assert section.count(f"- {form}:") == 1
+
+
+def test_the_craft_reference_declares_tone_and_clarity_rules() -> None:
+    raw = load_yaml(find_config_dir() / "scriptwriter" / "storytelling_forms.yaml")
+
+    assert raw["literary_tone"].strip()
+    assert len(raw["clarity_and_anti_cliche"]) == 4
+    assert all(str(rule).strip() for rule in raw["clarity_and_anti_cliche"])
+
+
+def test_the_new_story_craft_reaches_the_story_prompt_only() -> None:
+    story_prompt = build_writing_prompt(
+        account=AccountId.STORYTELLING,
+        constraints=load_script_constraints(AccountId.STORYTELLING),
+        brief="A clockmaker repairs a neighbour's watch.",
+        guidance=load_guidance(AccountId.STORYTELLING),
+    )
+    psychology_prompt = build_writing_prompt(
+        account=AccountId.PSYCHOLOGY,
+        constraints=load_script_constraints(AccountId.PSYCHOLOGY),
+        brief="Why waiting for certainty becomes a decision.",
+        guidance=load_guidance(AccountId.PSYCHOLOGY),
+    )
+
+    assert "# Literary tone" in story_prompt
+    assert "# Clarity and anti-cliché" in story_prompt
+    for phrase in STORY_CRAFT:
+        assert phrase in story_prompt
+        assert phrase not in psychology_prompt
+    raw = load_yaml(find_config_dir() / "scriptwriter" / "storytelling_forms.yaml")
+    for rule in raw["clarity_and_anti_cliche"] + raw["repetition_rules"]:
+        assert rule in story_prompt
+        assert rule not in psychology_prompt
 
 
 def test_the_craft_reference_never_mentions_an_audience_category() -> None:
