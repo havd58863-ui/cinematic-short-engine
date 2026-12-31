@@ -44,10 +44,28 @@ def _storytelling_craft(directory: pathlib.Path) -> str:
     forms = raw.get("forms")
     if not isinstance(forms, Mapping) or not forms:
         raise ConfigError("storytelling_forms.yaml must declare at least one narrative form")
+    tone = raw.get("literary_tone")
+    if not isinstance(tone, str) or not tone.strip():
+        raise ConfigError("storytelling_forms.yaml must declare literary_tone")
+    clarity = raw.get("clarity_and_anti_cliche")
+    if not isinstance(clarity, list) or not clarity:
+        raise ConfigError("storytelling_forms.yaml must declare clarity_and_anti_cliche rules")
+    if not all(isinstance(rule, str) and rule.strip() for rule in clarity):
+        raise ConfigError("storytelling_forms.yaml clarity_and_anti_cliche rules must be text")
     lines = [
-        "# Narrative forms for this account (choose exactly one primary form that fits the idea)",
-        str(raw.get("principle", "")).strip(),
+        "# Literary tone",
+        tone.strip(),
+        "",
+        "# Clarity and anti-cliché",
     ]
+    lines.extend(f"- {rule.strip()}" for rule in clarity)
+    lines.extend(
+        [
+            "",
+            "# Narrative forms for this account (choose exactly one primary form that fits the idea)",
+            str(raw.get("principle", "")).strip(),
+        ]
+    )
     for name, form in forms.items():
         lines.append(
             f"- {name}: engine {form['engine']}; shape {form['shape']}; ending {form['ending']}"

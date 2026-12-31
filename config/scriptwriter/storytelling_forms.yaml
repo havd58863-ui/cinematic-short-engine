@@ -10,6 +10,18 @@ principle: >-
   story feel like this channel; they never decide what happens. Pick the single form that
   the idea itself asks for, and let that form carry the beats.
 
+literary_tone: >-
+  Write every story with short-story depth and tactile folktale warmth: mature, human,
+  and understood on the first listen. Keep the telling plain and vivid, with no childish
+  tone and no direct moralising. Move at the fast rhythm of a vertical video of 60-120
+  seconds; let the images carry the wonder while the words stay concrete.
+
+clarity_and_anti_cliche:
+  - "Clear human reason: every mystery resolves through a concrete detail or a logical human motive the viewer understands at once. No vague poetic mystery, and no answer that arrives only as a mood."
+  - "Banned AI clichés: never use 'keeper of lost memories', 'house not on any map', 'floating/glowing books', 'memory flash in the air' or 'forgotten village secrets'. If a line sounds like a borrowed caption, replace it with a physical fact from this story."
+  - "LANTERN ANIME in visual_prompts: every shot must be physically filmable in practical warm light (a lantern, a candle, a sheet of paper, a table, two hands). No glowing magic, floating bodies or holographic effects."
+  - "on_screen_text is a live line, not a slide title: 3-5 short phrases that deepen the feeling or the irony. Never literal summary labels such as 'The Ten Year Cycle' or 'The Map's Secret'."
+
 forms:
   mystery_reveal:
     engine: "a gap the viewer feels before they can name it"
@@ -51,7 +63,7 @@ craft_rules:
   - "One engine per script: mystery, nostalgia, wonder, pursuit, bond, repetition, rule or return. Pick one and keep the others subordinate."
 
 repetition_rules:
-  - "Change the engine, not the mood: rotate between mystery, nostalgia, wonder, pursuit, bond, repetition, rule and return."
-  - "Change the relationship: siblings, two strangers, a marriage, a mentor and a student, a community, a person and a place all read differently, so choose the one the idea needs and never reuse the last one."
+  - "Change the narrative form and the world: rotate between mystery, nostalgia, wonder, pursuit, bond, repetition, rule and return, and move the story to a different place. A new prop in the same room is not a new world."
+  - "Change the relationship and the central purpose: siblings, two strangers, a marriage, a mentor and a student, a community, a person and a place all read differently, so choose the one the idea needs and change what the story is actually for."
   - "Change the ending: a reveal, a return, a refusal and a quiet acceptance are four different endings, and the last script already spent one of them."
-  - "Renaming is not rewriting: new names, colours or props over the same beat list is the same story with a new coat."
+  - "Never recycle a combination: a library, a book, a red coat and a ten-year cycle are one story, not a brand. Renaming props over the same beat list is the same story with a new coat."
